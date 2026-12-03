@@ -1,0 +1,1450 @@
+            << r.azMaeDeg << "\n";
+    f << "Median err (deg):   " << r.azMedianErrDeg << "\n";
+}
+
+// ------------------------------------------------------------
+//  Основная функция.
+// ------------------------------------------------------------
+EvalResult deepfar::evaluateModel(const std::string &datasetDir,
+                                  const std::string &labelsPath,
+                                  const std::string &modelPath,
+                                  const std::string &split,
+                                  const std::string &splitPath,
+                                  const std::string &outDir) {
+    EvalResult res;
+    res.split = split;
+
+    // 1. Ground truth.
+    const auto allLabels = loadLabels(labelsPath);
+
+    // 2. Сплит: для "val" — только val-индексы, иначе все.
+    std::vector<size_t> indices(allLabels.size());
+    std::iota(indices.begin(), indices.end(), 0);
+
+    if (split == "val") {
+        Dataset ds(datasetDir); // сканирует папки, сортирует
+        auto [trainIdx, valIdx] = ds.split(splitPath);
+
+        // Dataset и labels.json могут быть упорядочены по-разному,
+        // и используют разные разделители путей. normalizePath
+        // приводит оба к каноническому виду.
+        std::unordered_map<std::string, size_t> fileToLabel;
+        for (size_t i = 0; i < allLabels.size(); ++i)
+            fileToLabel[normalizePath(allLabels[i].file)] = i;
+
+        std::vector<size_t> valLabels;
+        valLabels.reserve(valIdx.size());
+        for (size_t di: valIdx) {
+            const std::string rel = normalizePath(ds.get(di).filepath);
+            auto it = fileToLabel.find(rel);
+            if (it != fileToLabel.end())
+                valLabels.push_back(it->second);
+            else
+                std::cerr << "warning: label not found for " << rel << "\n";
+        }
+        indices = std::move(valLabels);
+        std::cout << "Eval split=val: " << indices.size() << " files\n";
+    } else {
+        std::cout << "Eval split=all: " << indices.size() << " files\n";
+    }
+
+    if (indices.empty()) {
+        std::cerr << "evaluateModel: no files to evaluate\n";
+        return res;
+    }
+
+    // 3. Модель.
+    torch::Device device(torch::kCPU);
+    if (torch::cuda::is_available()) {
+        device = torch::Device(torch::kCUDA);
+        std::cout << "eval: using CUDA\n";
+    } else {
+        std::cout << "eval: using CPU\n";
+    }
+
+    auto model = std::make_shared<ClassifierNet>();
+    try {
+        torch::load(model, modelPath);
+    } catch (const std::exception &e) {
+        throw std::runtime_error(
+            std::string("evaluateModel: cannot load ") + modelPath
+            + ": " + e.what());
+    }
+    model->to(device);
+    model->eval();
+
+    // 4. Прогон.
+    std::vector<int> predClass(indices.size(), -1);
+    std::vector<float> conf(indices.size(), 0.0f);
+    std::vector<float> predAz(indices.size(), -1.0f);
+    std::vector<float> trueAz(indices.size(), -1.0f);
+    std::vector<LabelEntry> usedLabels;
+    usedLabels.reserve(indices.size());
+
+    std::vector<double> azErrors; // для MAE/медианы
+    azErrors.reserve(indices.size());
+
+    torch::NoGradGuard no_grad;
+
+    for (size_t k = 0; k < indices.size(); ++k) {
+        const auto &le = allLabels[indices[k]];
+        usedLabels.push_back(le);
+
+        // 4.1. WAV + спектрограмма + класс.
+        torch::Tensor audio;
+        try {
+            audio = loadWav8Ch(datasetDir + "/" + normalizePath(le.file));
+        } catch (const std::exception &e) {
+            std::cerr << "skip " << le.file << ": " << e.what() << "\n";
+            continue;
+        }
+
+        auto spec = computeSpectrogram(audio); // [8, F, T]
+        auto input = spec.unsqueeze(0).to(device); // [1, 8, F, T]
+        auto logits = model->forward(input); // [1, 7]
+        auto probs = torch::softmax(logits, 1).squeeze(0);
+
+        auto maxRes = probs.max(0);
+        predClass[k] = std::get<1>(maxRes).item<int>();
+        conf[k] = std::get<0>(maxRes).item<float>();
+
+        // 4.2. Азимут — SRP-PHAT (только если ground truth есть).
+        if (le.azimuthDeg >= 0.0f) {
+            try {
+                predAz[k] = computeSRP_PHAT(audio);
+                trueAz[k] = le.azimuthDeg;
+                azErrors.push_back(cyclicAzError(trueAz[k], predAz[k]));
+            } catch (const std::exception &e) {
+                std::cerr << "SRP-PHAT failed for " << le.file
+                        << ": " << e.what() << "\n";
+            }
+        }
+
+        // 4.3. Метрики класса.
+        if (le.classId >= 0 && le.classId < 7 && predClass[k] >= 0) {
+            res.confusion[le.classId][predClass[k]] += 1;
+            if (predClass[k] == le.classId) res.classCorrect += 1;
+        }
+
+        if ((k + 1) % 20 == 0 || k + 1 == indices.size())
+            std::cout << "  " << (k + 1) << "/" << indices.size() << "\r"
+                    << std::flush;
+    }
+    std::cout << "\n";
+
+    res.total = static_cast<int>(indices.size());
+    res.classAccuracy = (res.total > 0)
+                            ? (static_cast<double>(res.classCorrect) / res.total)
+                            : 0.0;
+
+    // 5. Азимутальные метрики.
+    res.azTotal = static_cast<int>(azErrors.size());
+    if (!azErrors.empty()) {
+        const double sum = std::accumulate(azErrors.begin(), azErrors.end(), 0.0);
+        res.azMaeDeg = sum / azErrors.size();
+
+        std::vector<double> sorted = azErrors;
+        std::sort(sorted.begin(), sorted.end());
+        const size_t mid = sorted.size() / 2;
+        res.azMedianErrDeg = (sorted.size() % 2 == 0)
+                                 ? 0.5 * (sorted[mid - 1] + sorted[mid])
+                                 : sorted[mid];
+    }
+
+    // 6. Запись результатов.
+    const std::string base = outDir + "/" + split;
+    writeEvalCsv(base + "_eval.csv",
+                 usedLabels, predClass, conf, predAz, trueAz);
+    writeConfusionCsv(base + "_confusion.csv", res.confusion);
+    writeSummaryTxt(base + "_summary.txt", res);
+
+    std::cout << "Wrote: " << base << "_eval.csv\n";
+    std::cout << "Wrote: " << base << "_confusion.csv\n";
+    std::cout << "Wrote: " << base << "_summary.txt\n";
+
+    return res;
+}
+
+
+
+
+
+// files\deepfar\model\src\eval_main.cpp
+#define NOMINMAX
+#include "eval.h"
+
+#include <filesystem>
+#include <iostream>
+#include <windows.h>
+
+namespace fs = std::filesystem;
+using namespace deepfar;
+
+// ------------------------------------------------------------
+//  eval.exe — оценка обученной модели по датасету.
+//
+//  Использование:
+//    eval.exe            -> прогон по val-сплиту
+//    eval.exe all        -> прогон по всему датасету
+//    eval.exe val        -> прогон по val-сплиту
+//
+//  Пути — относительные от корня проекта:
+//    dataset/          — датасет
+//    dataset/labels.json
+//    deepfar_model.pt  — обученная модель
+//    results/          — сюда пишем CSV/TXT
+// ------------------------------------------------------------
+int main(int argc, char** argv)
+{
+    SetConsoleOutputCP(CP_UTF8);
+    SetConsoleCP(CP_UTF8);
+
+    // Фиксируем CWD = корень проекта.
+    // MSVC кладёт exe в build/model/Release/, т.е. на ТРИ уровня ниже корня.
+    // CLion может класть в cmake-build-debug/model/, т.е. на ДВА уровня.
+    // Проверяем оба варианта.
+    {
+        fs::path exeDir = fs::absolute(argv[0]).parent_path();
+        fs::path root2 = exeDir / ".." / "..";
+        fs::path root3 = exeDir / ".." / ".." / "..";
+
+        if (fs::exists(root2 / "dataset") && fs::exists(root2 / "CMakeLists.txt"))
+            fs::current_path(fs::weakly_canonical(root2));
+        else if (fs::exists(root3 / "dataset") && fs::exists(root3 / "CMakeLists.txt"))
+            fs::current_path(fs::weakly_canonical(root3));
+        else
+            std::cerr << "warning: project root not found, CWD unchanged\n";
+    }
+
+    std::cout << "=== deepfar eval ===\n";
+    std::cout << "CWD: " << fs::current_path().string() << "\n";
+
+    std::string split = "val";
+    if (argc >= 2)
+    {
+        split = argv[1];
+        if (split != "all" && split != "val")
+        {
+            std::cerr << "usage: eval.exe [all|val]\n";
+            return 1;
+        }
+    }
+
+    try
+    {
+        EvalResult r = evaluateModel(
+            /*datasetDir=*/"dataset",
+            /*labelsPath=*/"dataset/labels.json",
+            /*modelPath=*/"deepfar_model.pt",
+            /*split=*/split,
+            /*splitPath=*/"results/split.json",
+            /*outDir=*/"results");
+
+        std::cout << "\n=== RESULT (" << r.split << ") ===\n";
+        std::cout << "Files:         " << r.total << "\n";
+        std::cout << "Class correct: " << r.classCorrect << " / " << r.total
+                  << " (" << (r.classAccuracy * 100.0) << "%)\n";
+        std::cout << "Azimuth MAE:   " << r.azMaeDeg << " deg"
+                  << " (median " << r.azMedianErrDeg << " deg, "
+                  << r.azTotal << " files)\n";
+    }
+    catch (const std::exception& e)
+    {
+        std::cerr << "Error: " << e.what() << "\n";
+        return 1;
+    }
+
+    return 0;
+}
+
+
+
+
+// files\deepfar\model\src\features.cpp
+#include "features.h"
+
+namespace deepfar
+{
+    torch::Tensor computeSpectrogram(const torch::Tensor& audio)
+    {
+        const int n_fft = 2048;
+        const int hop_length = 512;
+
+        auto window = torch::hann_window(n_fft);
+
+        // Список для хранения спектрограмм каждого канала
+        std::vector<torch::Tensor> channel_specs;
+        channel_specs.reserve(8);
+
+        // Проходим по каждому из 8 каналов отдельно
+        for (int ch = 0; ch < 8; ++ch)
+        {
+            // Берем один канал: форма [1, N]
+            auto channel_audio = audio[ch].unsqueeze(0);
+
+            // Делаем STFT для этого канала
+            auto stft = torch::stft(
+                channel_audio,
+                static_cast<int64_t>(n_fft),
+                static_cast<int64_t>(hop_length),
+                static_cast<int64_t>(n_fft),
+                std::optional<torch::Tensor>(window),
+                false, // center
+                "reflect", // pad_mode
+                false, // normalized
+                std::optional<bool>(true), // onesided
+                std::optional<bool>(true) // return_complex
+            );
+
+            // Получаем амплитуду и убираем размерность батча: [1, 1, F, T] -> [F, T]
+            auto mag = stft.abs().squeeze(0).squeeze(0);
+            channel_specs.push_back(mag);
+        }
+
+        // Склеиваем 8 каналов вместе по нулевой размерности: [8, F, T]
+        auto spec = torch::stack(channel_specs, 0);
+
+        // Берем логарифм (log-magnitude)
+        spec = torch::log(spec + 1e-6f);
+
+        // Обрезаем частоты выше 8000 Гц (оставляем первые 744 бина)
+        spec = spec.index({torch::indexing::Slice(), torch::indexing::Slice(0, 744), torch::indexing::Slice()});
+
+        return spec;
+    }
+} // namespace deepfar
+
+
+
+
+
+// files\deepfar\model\src\net.cpp
+#include "net.h"
+
+namespace deepfar
+{
+    ClassifierNet::ClassifierNet()
+    {
+        // 1. Сверточные слои (извлекают признаки)
+        features = torch::nn::Sequential(
+            // Вход: [B, 8, 744, 212]
+            torch::nn::Conv2d(torch::nn::Conv2dOptions(8, 32, 3).padding(1)),
+            torch::nn::BatchNorm2d(32),
+            torch::nn::ReLU(),
+            torch::nn::MaxPool2d(2), // -> [B, 32, 372, 106]
+
+            torch::nn::Conv2d(torch::nn::Conv2dOptions(32, 64, 3).padding(1)),
+            torch::nn::BatchNorm2d(64),
+            torch::nn::ReLU(),
+            torch::nn::MaxPool2d(2), // -> [B, 64, 186, 53]
+
+            torch::nn::Conv2d(torch::nn::Conv2dOptions(64, 128, 3).padding(1)),
+            torch::nn::BatchNorm2d(128),
+            torch::nn::ReLU(),
+            torch::nn::MaxPool2d(2) // -> [B, 128, 93, 26]
+        );
+
+        // Регистрируем слои в модуле
+        register_module("features", features);
+
+        // 2. Полносвязный слой (классификатор)
+        // После сверток и Global Average Pooling у нас будет 128 признаков
+        classifier = torch::nn::Linear(128, 7); // 7 классов
+        register_module("classifier", classifier);
+    }
+
+    torch::Tensor ClassifierNet::forward(torch::Tensor x)
+    {
+        // Прогоняем через свертки
+        x = features->forward(x);
+
+        // Global Average Pooling: усредняем по высоте (F) и ширине (T)
+        // [B, 128, 93, 26] -> [B, 128, 1, 1]
+        x = torch::adaptive_avg_pool2d(x, {1, 1});
+
+        // Убираем лишние размерности: [B, 128, 1, 1] -> [B, 128]
+        x = x.flatten(1);
+
+        // Получаем логиты: [B, 7]
+        x = classifier->forward(x);
+
+        return x;
+    }
+} // namespace deepfar
+
+
+
+
+
+// files\deepfar\model\src\train.cpp
+#define NOMINMAX
+#include "dataset.h"
+#include "wav_loader.h"
+#include "features.h"
+#include "net.h"
+#include <iostream>
+#include <windows.h>
+#include <algorithm>
+#include <random>
+
+using namespace deepfar;
+
+int main()
+{
+    SetConsoleOutputCP(CP_UTF8);
+
+    // --- 1. Автоопределение устройства ---
+    torch::Device device(torch::kCPU);
+    if (torch::cuda::is_available())
+    {
+        device = torch::Device(torch::kCUDA);
+        std::cout << "CUDA is available! Training on GPU.\n";
+    }
+    else
+    {
+        std::cout << "Training on CPU. (This might take a while)\n";
+    }
+
+    // --- 2. Загрузка датасета ---
+    Dataset dataset("dataset");
+    auto [trainIdx, valIdx] = dataset.split();
+    std::cout << "Train samples: " << trainIdx.size()
+        << ", Val samples: " << valIdx.size() << "\n";
+
+    // --- 3. Создание модели ---
+    auto model = std::make_shared<ClassifierNet>();
+    model->to(device);
+
+    // --- 4. Оптимизатор и Loss ---
+    // Скорость обучения 0.001, но с шаговым планировщиком
+    torch::optim::Adam optimizer(model->parameters(), torch::optim::AdamOptions(1e-3));
+    torch::nn::CrossEntropyLoss criterion;
+
+    // Планировщик: каждые 10 эпох уменьшаем скорость обучения в 2 раза
+    // (помогает сети "успокоиться" и точнее настроить веса в конце)
+    auto scheduler = torch::optim::StepLR(optimizer, /*step_size=*/10, /*gamma=*/0.5);
+
+    // --- 5. Параметры обучения ---
+    const int epochs = 30; // Полноценное обучение
+    const int batch_size = 16; // Чуть больше батч — стабильнее градиент
+
+    float best_val_acc = 0.0f;
+
+    std::cout << "Starting full training for " << epochs << " epochs...\n\n";
+
+    for (int epoch = 1; epoch <= epochs; ++epoch)
+    {
+        // ================= TRAIN =================
+        model->train();
+        float running_loss = 0.0;
+        int train_correct = 0;
+        int train_total = 0;
+
+        // Перемешиваем индексы тренировочной выборки каждую эпоху
+        std::vector<size_t> shuffled_train = trainIdx;
+        std::mt19937 g(epoch);
+        std::shuffle(shuffled_train.begin(), shuffled_train.end(), g);
+
+        for (size_t i = 0; i < shuffled_train.size(); i += batch_size)
+        {
+            size_t end = std::min(i + batch_size, shuffled_train.size());
+            std::vector<torch::Tensor> batch_specs;
+            std::vector<int64_t> batch_labels;
+
+            for (size_t j = i; j < end; ++j)
+            {
+                const auto& sample = dataset.get(shuffled_train[j]);
+                auto audio = loadWav8Ch(sample.filepath);
+                auto spec = computeSpectrogram(audio);
+                batch_specs.push_back(spec);
+                batch_labels.push_back(sample.classId);
+            }
+
+            auto inputs = torch::stack(batch_specs).to(device);
+            auto targets = torch::tensor(batch_labels).to(device);
+
+            optimizer.zero_grad();
+            auto outputs = model->forward(inputs);
+            auto loss = criterion(outputs, targets);
+
+            loss.backward();
+            optimizer.step();
+
+            running_loss += loss.item<float>();
+            auto pred = outputs.argmax(1);
+            train_correct += pred.eq(targets).sum().item<int>();
+            train_total += targets.size(0);
+        }
+
+        float train_acc = 100.0f * train_correct / train_total;
+        float avg_train_loss = running_loss / (train_total / (float)batch_size);
+
+        // ================= VALIDATION =================
+        model->eval();
+        int val_correct = 0;
+        int val_total = 0;
+        float val_loss = 0.0;
+
+        torch::NoGradGuard no_grad;
+        for (size_t i = 0; i < valIdx.size(); i += batch_size)
+        {
+            size_t end = std::min(i + batch_size, valIdx.size());
+            std::vector<torch::Tensor> batch_specs;
+            std::vector<int64_t> batch_labels;
+
+            for (size_t j = i; j < end; ++j)
+            {
+                const auto& sample = dataset.get(valIdx[j]);
+                auto audio = loadWav8Ch(sample.filepath);
+                auto spec = computeSpectrogram(audio);
+                batch_specs.push_back(spec);
+                batch_labels.push_back(sample.classId);
+            }
+
+            auto inputs = torch::stack(batch_specs).to(device);
+            auto targets = torch::tensor(batch_labels).to(device);
+
+            auto outputs = model->forward(inputs);
+            auto loss = criterion(outputs, targets);
+            val_loss += loss.item<float>();
+
+            auto pred = outputs.argmax(1);
+            val_correct += pred.eq(targets).sum().item<int>();
+            val_total += targets.size(0);
+        }
+
+        float val_acc = 100.0f * val_correct / val_total;
+        float avg_val_loss = val_loss / (val_total / (float)batch_size);
+
+        // Шаг планировщика
+        scheduler.step();
+
+        std::cout << "Epoch [" << epoch << "/" << epochs << "] "
+            << "Train Loss: " << avg_train_loss << ", "
+            << "Train Acc: " << train_acc << "% | "
+            << "Val Loss: " << avg_val_loss << ", "
+            << "Val Acc: " << val_acc << "%";
+
+        // ================= SAVE BEST =================
+        if (val_acc > best_val_acc)
+        {
+            best_val_acc = val_acc;
+            torch::save(model, "deepfar_model.pt");
+            std::cout << "  [*] Saved best model (Val Acc: " << best_val_acc << "%)";
+        }
+        std::cout << "\n";
+    }
+
+    std::cout << "\nTraining complete! Best Val Accuracy: " << best_val_acc << "%\n";
+    std::cout << "Model saved to: deepfar_model.pt\n";
+
+    return 0;
+}
+
+
+
+
+
+// files\deepfar\model\src\wav_loader.cpp
+#include "wav_loader.h"
+#include <fstream>
+#include <vector>
+#include <stdexcept>
+#include <cstdint>
+#include <iostream>
+
+namespace deepfar
+{
+    torch::Tensor loadWav8Ch(const std::string& filepath)
+    {
+        std::ifstream f(filepath, std::ios::binary);
+        if (!f) throw std::runtime_error("Cannot open file: " + filepath);
+
+        char riff[4], wave[4];
+        uint32_t riffSize;
+        f.read(riff, 4);
+        f.read(reinterpret_cast<char*>(&riffSize), 4);
+        f.read(wave, 4);
+
+        if (std::string(riff, 4) != "RIFF" || std::string(wave, 4) != "WAVE")
+        {
+            throw std::runtime_error("Not a RIFF/WAVE file: " + filepath);
+        }
+
+        uint16_t audioFormat = 0, numChannels = 0, bitsPerSample = 0;
+        uint32_t sampleRate = 0, dataSize = 0;
+
+        while (f)
+        {
+            char chunkId[4];
+            uint32_t chunkSize;
+            f.read(chunkId, 4);
+            f.read(reinterpret_cast<char*>(&chunkSize), 4);
+            if (!f) break;
+
+            std::string id(chunkId, 4);
+            if (id == "fmt ")
+            {
+                f.read(reinterpret_cast<char*>(&audioFormat), 2);
+                f.read(reinterpret_cast<char*>(&numChannels), 2);
+                f.read(reinterpret_cast<char*>(&sampleRate), 4);
+                f.seekg(6, std::ios::cur); // skip byteRate & blockAlign
+                f.read(reinterpret_cast<char*>(&bitsPerSample), 2);
+                if (chunkSize > 16) f.seekg(chunkSize - 16, std::ios::cur);
+            }
+            else if (id == "data")
+            {
+                dataSize = chunkSize;
+                break;
+            }
+            else
+            {
+                f.seekg(chunkSize, std::ios::cur);
+            }
+        }
+
+        if (audioFormat != 3 || bitsPerSample != 32 || numChannels != 8 || sampleRate != 22050)
+        {
+            throw std::runtime_error("Unsupported WAV format. Expected: float32, 8ch, 22050Hz.");
+        }
+
+        const int numSamples = dataSize / (numChannels * sizeof(float));
+        std::vector<float> buffer(numSamples * numChannels);
+        f.read(reinterpret_cast<char*>(buffer.data()), dataSize);
+
+        auto options = torch::TensorOptions().dtype(torch::kFloat32);
+        torch::Tensor tensor = torch::from_blob(buffer.data(), {numSamples, numChannels}, options);
+
+        // Транспонируем в [8, N] и делаем непрерывным в памяти
+        return tensor.transpose(0, 1).contiguous();
+    }
+} // namespace deepfar
+
+
+
+
+
+// files\deepfar\simulator\CMakeLists.txt
+# simulator
+add_executable(simulator
+        main.cpp
+        core/source_model.cpp
+        core/propagation.cpp
+        core/scene.cpp
+        core/ocean_noise.cpp
+        core/dolphin_whistle_test.cpp
+        dataset/generator.cpp
+)
+
+target_include_directories(simulator PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/core
+)
+
+target_link_libraries(simulator PRIVATE common)
+
+
+
+
+// files\deepfar\simulator\main.cpp
+#define NOMINMAX
+#include "types.h"
+#include "math_constants.h"
+#include "uca_geometry.h"
+#include "source_model.h"
+#include "scene.h"
+#include "dataset/generator.h"
+#include "params.h"
+#include "core/dolphin_whistle_test.h"
+
+#include <iostream>
+#include <iomanip>
+#include <array>
+#include <vector>
+#include <fstream>
+#include <cstdint>
+#include <string>
+#include <algorithm>
+#include <memory>
+#include <windows.h>
+
+using namespace hydro;
+
+// ------------------------------------------------------------
+//  WAV-писатель (для одиночных тестовых файлов).
+// ------------------------------------------------------------
+template <typename Channels>
+static bool writeWavFloat32(const std::string& path,
+                            const Channels& channels,
+                            int sampleRate)
+{
+    if (channels.empty()) return false;
+    const uint16_t numChannels = static_cast<uint16_t>(channels.size());
+    const size_t numSamples = channels[0].size();
+    for (const auto& ch : channels)
+    {
+        if (ch.size() != numSamples) return false;
+    }
+
+    std::ofstream f(path, std::ios::binary);
+    if (!f) return false;
+
+    const uint32_t dataBytes = static_cast<uint32_t>(numSamples * numChannels * 4);
+    const uint32_t fmtChunkSize = 16;
+    const uint16_t audioFormat = 3;
+    const uint16_t bitsPerSample = 32;
+    const uint32_t byteRate = sampleRate * numChannels * (bitsPerSample / 8);
+    const uint16_t blockAlign = numChannels * (bitsPerSample / 8);
+    const uint32_t riffSize = 4 + (8 + fmtChunkSize) + (8 + dataBytes);
+
+    auto writeU32 = [&](uint32_t v) { f.write(reinterpret_cast<const char*>(&v), 4); };
+    auto writeU16 = [&](uint16_t v) { f.write(reinterpret_cast<const char*>(&v), 2); };
+
+    f.write("RIFF", 4);
+    writeU32(riffSize);
+    f.write("WAVE", 4);
+    f.write("fmt ", 4);
+    writeU32(fmtChunkSize);
+    writeU16(audioFormat);
+    writeU16(numChannels);
+    writeU32(sampleRate);
+    writeU32(byteRate);
+    writeU16(blockAlign);
+    writeU16(bitsPerSample);
+    f.write("data", 4);
+    writeU32(dataBytes);
+
+    std::vector<float> frame(numChannels);
+    for (size_t s = 0; s < numSamples; ++s)
+    {
+        for (uint16_t c = 0; c < numChannels; ++c)
+        {
+            frame[c] = channels[c][s];
+        }
+        f.write(reinterpret_cast<const char*>(frame.data()), numChannels * 4);
+    }
+    return true;
+}
+
+// ------------------------------------------------------------
+//  WAV-писатель для МОНО (один канал).
+// ------------------------------------------------------------
+static bool writeMonoWavFloat32(const std::string& path,
+                                const std::vector<float>& samples,
+                                int sampleRate)
+{
+    if (samples.empty()) return false;
+
+    std::ofstream f(path, std::ios::binary);
+    if (!f) return false;
+
+    const uint16_t numChannels = 1;
+    const size_t numSamples = samples.size();
+    const uint32_t dataBytes = static_cast<uint32_t>(numSamples * 4);
+    const uint32_t fmtChunkSize = 16;
+    const uint16_t audioFormat = 3;
+    const uint16_t bitsPerSample = 32;
+    const uint32_t byteRate = sampleRate * numChannels * (bitsPerSample / 8);
+    const uint16_t blockAlign = numChannels * (bitsPerSample / 8);
+    const uint32_t riffSize = 4 + (8 + fmtChunkSize) + (8 + dataBytes);
+
+    auto writeU32 = [&](uint32_t v) { f.write(reinterpret_cast<const char*>(&v), 4); };
+    auto writeU16 = [&](uint16_t v) { f.write(reinterpret_cast<const char*>(&v), 2); };
+
+    f.write("RIFF", 4);
+    writeU32(riffSize);
+    f.write("WAVE", 4);
+    f.write("fmt ", 4);
+    writeU32(fmtChunkSize);
+    writeU16(audioFormat);
+    writeU16(numChannels);
+    writeU32(sampleRate);
+    writeU32(byteRate);
+    writeU16(blockAlign);
+    writeU16(bitsPerSample);
+    f.write("data", 4);
+    writeU32(dataBytes);
+
+    f.write(reinterpret_cast<const char*>(samples.data()), dataBytes);
+    return true;
+}
+
+// ------------------------------------------------------------
+//  Спектр (DFT) + ASCII-график.
+// ------------------------------------------------------------
+static std::vector<float> amplitudeSpectrum(const std::vector<float>& x)
+{
+    const int N = static_cast<int>(x.size());
+    const int half = N / 2;
+    std::vector<float> spec(half, 0.0f);
+    std::vector<float> w(N);
+    for (int i = 0; i < N; ++i)
+        w[i] = 0.5f * (1.0f - std::cos(TWO_PI_F * i / (N - 1)));
+
+    for (int k = 0; k < half; ++k)
+    {
+        float re = 0.0f, im = 0.0f;
+        const float wk = -TWO_PI_F * k / N;
+        for (int n = 0; n < N; ++n)
+        {
+            const float xn = x[n] * w[n];
+            const float ang = wk * n;
+            re += xn * std::cos(ang);
+            im += xn * std::sin(ang);
+        }
+        spec[k] = std::sqrt(re * re + im * im) / (N * 0.5f);
+    }
+    return spec;
+}
+
+static void printSpectrumAscii(const std::vector<float>& spectrum,
+                               float fs, int fftSize, int topN = 15)
+{
+    struct Peak
+    {
+        int bin;
+        float freq;
+        float amp;
+    };
+    std::vector<Peak> peaks;
+    for (int k = 2; k < static_cast<int>(spectrum.size()) - 1; ++k)
+    {
+        if (spectrum[k] > spectrum[k - 1] && spectrum[k] > spectrum[k + 1])
+            peaks.push_back({k, k * fs / fftSize, spectrum[k]});
+    }
+    std::sort(peaks.begin(), peaks.end(),
+              [](const Peak& a, const Peak& b) { return a.amp > b.amp; });
+    if (static_cast<int>(peaks.size()) > topN) peaks.resize(topN);
+    std::sort(peaks.begin(), peaks.end(),
+              [](const Peak& a, const Peak& b) { return a.freq < b.freq; });
+
+    float maxAmp = 0.0f;
+    for (const auto& p : peaks) if (p.amp > maxAmp) maxAmp = p.amp;
+    if (maxAmp <= 0.0f) maxAmp = 1.0f;
+
+    std::cout << "  Freq (Hz)  |  Amplitude  |  Bar\n";
+    std::cout << "  -----------+-------------+--------------------------------\n";
+    for (const auto& p : peaks)
+    {
+        const int barLen = static_cast<int>(30.0f * p.amp / maxAmp + 0.5f);
+        std::string bar(barLen, '#');
+        std::cout << "  " << std::setw(9) << std::fixed << std::setprecision(2)
+            << p.freq << "  |  "
+            << std::setw(9) << std::setprecision(5) << p.amp
+            << "  |  " << bar << "\n";
+    }
+    std::cout << "\n";
+}
+
+// ------------------------------------------------------------
+//  Вспомогательная: спросить y/n.
+// ------------------------------------------------------------
+static int askYesNo(const std::string& prompt)
+{
+    while (true)
+    {
+        std::cout << prompt << " [y/n/q]: ";
+        std::string line;
+        if (!std::getline(std::cin, line)) return -1;
+        if (line.empty()) continue;
+        char c = static_cast<char>(std::tolower(line[0]));
+        if (c == 'y') return 1;
+        if (c == 'n') return 0;
+        if (c == 'q' || c == '0') return -1;
+    }
+}
+
+// ------------------------------------------------------------
+//  Сборка сцены по выбору пользователя + генерация WAV.
+// ------------------------------------------------------------
+static void runCustomScene(const UcaGeometry& uca, float fs)
+{
+    std::cout << "\n=== Сборка сцены ===\n";
+
+    bool useProp = false;
+    bool useEng = false;
+    bool useDolphin = false;
+    bool useOcean = false;
+
+    while (true)
+    {
+        int r = askYesNo("Включить ВИНТ?      ");
+        if (r < 0) return;
+        useProp = (r == 1);
+
+        r = askYesNo("Включить ДВИГАТЕЛЬ? ");
+        if (r < 0) return;
+        useEng = (r == 1);
+
+        r = askYesNo("Включить ДЕЛЬФИНА?  ");
+        if (r < 0) return;
+        useDolphin = (r == 1);
+
+        r = askYesNo("Включить ШУМ ОКЕАНА?");
+        if (r < 0) return;
+        useOcean = (r == 1);
+
+        if (useProp || useEng || useDolphin || useOcean) break;
+        std::cout << "!!! Нужна хотя бы одна компонента. Повторите.\n\n";
+    }
+
+    // --- Добавлять ли океан к чистым классам (как в датасете) ---
+    bool mixOcean = false;
+    {
+        int r = askYesNo("Добавлять звук океана к чистым классам?");
+        if (r < 0) return;
+        mixOcean = (r == 1);
+    }
+
+    float azimuth = SCENE_AZIMUTH_DEG;
+    if (useProp || useEng || useDolphin)
+    {
+        std::cout << "Азимут (0..359) [Enter = " << SCENE_AZIMUTH_DEG << "]: ";
+        std::string line;
+        std::getline(std::cin, line);
+        if (!line.empty())
+        {
+            try { azimuth = std::stof(line); }
+            catch (...) { azimuth = SCENE_AZIMUTH_DEG; }
+        }
+    }
+
+    float recvSnr = SCENE_RECEIVER_SNR_DB;
+    std::cout << "SNR приёмника (dB) [Enter = " << SCENE_RECEIVER_SNR_DB << "]: ";
+    {
+        std::string line;
+        std::getline(std::cin, line);
+        if (!line.empty())
+        {
+            try { recvSnr = std::stof(line); }
+            catch (...) { recvSnr = SCENE_RECEIVER_SNR_DB; }
+        }
+    }
+
+    // --- Азимут дельфина: спрашиваем, только если он включён ---
+    float dolphinAz = azimuth;
+    if (useDolphin)
+    {
+        std::cout << "Азимут дельфина (0..359) [Enter = " << azimuth << "]: ";
+        std::string line;
+        std::getline(std::cin, line);
+        if (!line.empty())
+        {
+            try { dolphinAz = std::stof(line); }
+            catch (...) { dolphinAz = azimuth; }
+        }
+    }
+
+    const int totalSamples = static_cast<int>(fs) * SCENE_DURATION_SEC;
+
+    SceneParams baseSp;
+    baseSp.soundSpeed = SOUND_SPEED_WATER;
+    baseSp.receiverSnrDb = recvSnr;
+    baseSp.noiseSeed = 42;
+    baseSp.oceanEnabled = false;
+
+    auto fillOceanParams = [](OceanNoiseParams& op)
+    {
+        op.level = OCEAN_LEVEL;
+        op.rumbleWeight = OCEAN_RUMBLE_WEIGHT;
+        op.midWeight = OCEAN_MID_WEIGHT;
+        op.hissWeight = OCEAN_HISS_WEIGHT;
+        op.rumbleSlope = OCEAN_RUMBLE_SLOPE;
+        op.midSlope = OCEAN_MID_SLOPE;
+        op.hissSlope = OCEAN_HISS_SLOPE;
+        op.spikeRate = OCEAN_SPIKE_RATE;
+        op.spikeAmp = OCEAN_SPIKE_AMP;
+        op.spikeSpatialFrac = OCEAN_SPIKE_SPATIAL_FRAC;
+        op.dropTauMinMs = OCEAN_DROP_TAU_MIN_MS;
+        op.dropTauMaxMs = OCEAN_DROP_TAU_MAX_MS;
+        op.bubbleTauMinMs = OCEAN_BUBBLE_TAU_MIN_MS;
+        op.bubbleTauMaxMs = OCEAN_BUBBLE_TAU_MAX_MS;
+        op.bubbleFreqStartMin = OCEAN_BUBBLE_F0_MIN;
+        op.bubbleFreqStartMax = OCEAN_BUBBLE_F0_MAX;
+        op.bubbleFreqEndMin = OCEAN_BUBBLE_F1_MIN;
+        op.bubbleFreqEndMax = OCEAN_BUBBLE_F1_MAX;
+        op.clickTauMinMs = OCEAN_CLICK_TAU_MIN_MS;
+        op.clickTauMaxMs = OCEAN_CLICK_TAU_MAX_MS;
+        op.echoCount = OCEAN_ECHO_COUNT;
+        op.echoDelayMinMs = OCEAN_ECHO_DELAY_MIN_MS;
+        op.echoDelayMaxMs = OCEAN_ECHO_DELAY_MAX_MS;
+        op.echoGainMin = OCEAN_ECHO_GAIN_MIN;
+        op.echoGainMax = OCEAN_ECHO_GAIN_MAX;
+        op.echoAzSpreadDeg = OCEAN_ECHO_AZ_SPREAD_DEG;
+        op.waveRate = OCEAN_WAVE_RATE;
+        op.waveAmp = OCEAN_WAVE_AMP;
+        op.waveDurationMinS = OCEAN_WAVE_DURATION_MIN_S;
+        op.waveDurationMaxS = OCEAN_WAVE_DURATION_MAX_S;
+        op.waveSpatialFrac = OCEAN_WAVE_SPATIAL_FRAC;
+        op.modulationDepth = OCEAN_MODULATION_DEPTH;
+        op.modulationHz = OCEAN_MODULATION_HZ;
+        op.seed = OCEAN_SEED;
+    };
+
+    auto makeProp = []() -> std::unique_ptr<SourceModel>
+    {
+        PropellerParams pp;
+        pp.numBlades = PROP_NUM_BLADES;
+        pp.rpm = PROP_RPM;
+        pp.depthM = PROP_DEPTH_M;
+        pp.numHarmonics = PROP_NUM_HARMONICS;
+        pp.modulationDepth = PROP_MODULATION_DEPTH;
+        pp.modulationHz = PROP_MODULATION_HZ;
+        pp.cavitation = PROP_CAVITATION;
+        pp.snrDb = PROP_SNR_DB;
+        pp.seed = PROP_SEED;
+        return std::make_unique<PropellerSubmarine>(pp);
+    };
+
+    auto makeEng = []() -> std::unique_ptr<SourceModel>
+    {
+        EngineParams ep;
+        ep.rpm = ENG_RPM;
+        ep.numHarmonics = ENG_NUM_HARMONICS;
+        ep.numResonances = ENG_NUM_RESONANCES;
+        ep.mechNoiseLevel = ENG_MECH_NOISE_LEVEL;
+        ep.snrDb = ENG_SNR_DB;
+        ep.seed = ENG_SEED;
+        return std::make_unique<EngineSubmarine>(ep);
+    };
+
+    auto makeDolphin = []() -> std::unique_ptr<SourceModel>
+    {
+        DolphinWhistleTestParams dp;
+
+        // Те же отлаженные параметры, что в generator.cpp для класса Dolphin.
+        dp.fStartMin = 2000.0f;
+        dp.fStartMax = 3000.0f;
+        dp.fEndMin = 800.0f;
+        dp.fEndMax = 1200.0f;
+
+        dp.phraseCount = 4; // 4 фразы на 5 сек
+        dp.fMaxLimit = 6000.0f; // не улетать в 11025 Гц
+
+        dp.harm1Db = -20.0f;
+        dp.harm2Db = -30.0f;
+        dp.harm3Db = -40.0f;
+
+        dp.crackleLevel = 4.0f; // громче стрёкот
+
+        dp.seed = DOLPHIN_SEED;
+        return std::make_unique<DolphinWhistleSource>(dp);
+    };
+
+    if (useProp)
+    {
+        SceneParams sp = baseSp;
+        Scene scene;
+        scene.setParams(sp);
+        {
+            auto src = makeProp();
+            src->setAzimuthDeg(azimuth);
+            scene.addSource(std::move(src));
+        }
+
+        std::array<std::vector<float>, NUM_CHANNELS> ch8;
+        scene.generate(ch8, totalSamples, fs, uca);
+
+        const std::string name = "scene_propeller.wav";
+        if (writeWavFloat32(name, ch8, static_cast<int>(fs)))
+            std::cout << "  Saved: " << name << "\n";
+        else
+            std::cout << "  FAILED: " << name << "\n";
+    }
+
+    if (useEng)
+    {
+        SceneParams sp = baseSp;
+        Scene scene;
+        scene.setParams(sp);
+        {
+            auto src = makeEng();
+            src->setAzimuthDeg(azimuth);
+            scene.addSource(std::move(src));
+        }
+
+        std::array<std::vector<float>, NUM_CHANNELS> ch8;
+        scene.generate(ch8, totalSamples, fs, uca);
+
+        const std::string name = "scene_engine.wav";
+
+        if (writeWavFloat32(name, ch8, static_cast<int>(fs)))
+            std::cout << "  Saved: " << name << "\n";
+        else
+            std::cout << "  FAILED: " << name << "\n";
+    }
+
+    if (useDolphin)
+    {
+        SceneParams sp = baseSp;
+        Scene scene;
+        scene.setParams(sp);
+        {
+            auto src = makeDolphin();
+            src->setAzimuthDeg(dolphinAz);
+            scene.addSource(std::move(src));
+        }
+
+        std::array<std::vector<float>, NUM_CHANNELS> ch8;
+        scene.generate(ch8, totalSamples, fs, uca);
+
+        const std::string name = "scene_dolphin.wav";
+
+        if (writeWavFloat32(name, ch8, static_cast<int>(fs)))
+            std::cout << "  Saved: " << name << "\n";
+        else
+            std::cout << "  FAILED: " << name << "\n";
+    }
+
+    if (useOcean)
+    {
+        SceneParams sp = baseSp;
+        sp.oceanEnabled = true;
+        fillOceanParams(sp.oceanParams);
+
+        Scene scene;
+        scene.setParams(sp);
+
+        std::array<std::vector<float>, NUM_CHANNELS> ch8;
+        scene.generate(ch8, totalSamples, fs, uca);
+
+        const std::string name = "scene_ocean.wav";
+        if (writeWavFloat32(name, ch8, static_cast<int>(fs)))
+            std::cout << "  Saved: " << name << "\n";
+        else
+            std::cout << "  FAILED: " << name << "\n";
+    }
+
+    {
+        SceneParams sp = baseSp;
+        if (useOcean)
+        {
+            sp.oceanEnabled = true;
+            fillOceanParams(sp.oceanParams);
+        }
+
+        Scene scene;
+        scene.setParams(sp);
+        if (useProp)
+        {
+            auto src = makeProp();
+            src->setAzimuthDeg(azimuth);
+            scene.addSource(std::move(src));
+        }
+        if (useEng)
+        {
+            auto src = makeEng();
+            src->setAzimuthDeg(azimuth);
+            scene.addSource(std::move(src));
+        }
+        if (useDolphin)
+        {
+            auto src = makeDolphin();
+            src->setAzimuthDeg(dolphinAz);
+            scene.addSource(std::move(src));
+        }
+
+        std::array<std::vector<float>, NUM_CHANNELS> ch8;
+        scene.generate(ch8, totalSamples, fs, uca);
+
+        const std::string name = "scene_combined.wav";
+        if (writeWavFloat32(name, ch8, static_cast<int>(fs)))
+            std::cout << "  Saved: " << name << "\n";
+        else
+            std::cout << "  FAILED: " << name << "\n";
+
+        std::cout << "\n  Spectrum (combined, channel 0, first 8192 samples):\n";
+        const int FFT_N = std::min(8192, totalSamples);
+        std::vector<float> seg(ch8[0].begin(), ch8[0].begin() + FFT_N);
+        auto spec = amplitudeSpectrum(seg);
+        printSpectrumAscii(spec, fs, FFT_N, 15);
+    }
+
+    // --- 5 профилей подлодок (10 сек каждый) ---
+    std::cout << "\n=== Профили подлодок (10 сек) ===\n";
+    {
+        // Базовые параметры сцены — те же, что у остальных файлов.
+        SceneParams baseSp2;
+        baseSp2.soundSpeed = SOUND_SPEED_WATER;
+        baseSp2.receiverSnrDb = recvSnr;
+        baseSp2.noiseSeed = 42;
+        baseSp2.oceanEnabled = false;
+
+        DatasetParams dp;
+        dp.sampleRate = fs;
+        dp.outputDir = "."; // пишем в текущую папку
+        dp.masterSeed = 20260924;
+        dp.receiverSnrDb = recvSnr;
+        dp.azimuthDeg = azimuth; // <--- азимут передаём через DatasetParams
+
+        DatasetSelection sel; // не используется в этом методе
+        DatasetGenerator gen(uca, dp, sel);
+        const int n = gen.generateSingleProfiles(
+            baseSp2, 10, azimuth, dolphinAz, useDolphin, mixOcean);
+        std::cout << "  Created: " << n << " file(s).\n";
+    }
+
+    std::cout << "\n";
+}
+
+// ------------------------------------------------------------
+//  Режим "1" — одиночные тестовые WAV.
+// ------------------------------------------------------------
+static void generateSingleFiles(const UcaGeometry& uca, float fs)
+{
+    runCustomScene(uca, fs);
+}
+
+// ------------------------------------------------------------
+//  ТЕСТОВЫЙ РЕЖИМ: генерация свиста дельфина (моно).
+//
+//  Новая архитектура: НЕПРЕРЫВНЫЙ длинный ЧМ-сигнал
+//  на всю длительность, U-образная траектория частоты,
+//  низкие частоты — часть свиста, стрёкот — «шершавый».
+// ------------------------------------------------------------
+static void generateWhistleTest(float fs)
+{
+    std::cout << "\n=== ТЕСТ: свист дельфина (моно) ===\n";
+    std::cout << "  Модель: DolphinWhistleTest\n";
+    std::cout << "  Длительность: 5 сек\n";
+    std::cout << "  Частота дискретизации: " << fs << " Гц\n";
+    std::cout << "  Формат: моно, 32-bit float\n\n";
+
+    DolphinWhistleTestParams p;
+    p.fs = fs;
+    p.durationSec = 5.0f;
+    p.seed = 77777;
+    // Всё остальное — из .h (дефолты).
+
+    DolphinWhistleTest gen(p);
+
+    const int totalSamples = static_cast<int>(fs * p.durationSec);
+    std::vector<float> buffer(totalSamples, 0.0f);
+
+    gen.generate(buffer.data(), totalSamples);
+
+    // --- 8-канальная раскладка ---
+    UcaGeometry uca(NUM_CHANNELS, UCA_RADIUS_M);
+    Propagation::Params pp;
+    pp.azimuthDeg = SCENE_AZIMUTH_DEG; // 45° из params.h
+    pp.soundSpeed = SOUND_SPEED_WATER;
+    pp.receiverSnrDb = SCENE_RECEIVER_SNR_DB;
+    pp.noiseSeed = 42;
+
+    Propagation prop(pp);
+    std::array<std::vector<float>, NUM_CHANNELS> ch8;
+
+    // Раскладываем моно на 8 каналов через ядро проекта
+    prop.propagate(buffer, totalSamples, fs, uca, ch8);
+
+    const std::string name = "whistle_test_8ch.wav";
+    if (writeWavFloat32(name, ch8, static_cast<int>(fs)))
+        std::cout << "  Saved: " << name << " (8 ch)\n";
+    else
+        std::cout << "  FAILED: " << name << "\n";
+
+    std::cout << "  Прогоните " << name << " через sound_digit и пришлите отчёт.\n\n";
+}
+
+// ------------------------------------------------------------
+//  Режим "2" — пакетный датасет.
+// ------------------------------------------------------------
+static void generateDataset(const UcaGeometry& uca, float fs)
+{
+    std::cout << "\n=== Генерация датасета ===\n";
+
+    DatasetSelection sel;
+    while (true)
+    {
+        int r = askYesNo("Генерировать 5 профилей подлодок?");
+        if (r < 0) return;
+        sel.profiles = (r == 1);
+
+        r = askYesNo("Генерировать Dolphin?            ");
+        if (r < 0) return;
+        sel.dolphin = (r == 1);
+
+        r = askYesNo("Генерировать OceanNoise?         ");
+        if (r < 0) return;
+        sel.ocean = (r == 1);
+
+        if (sel.profiles || sel.dolphin || sel.ocean) break;
+        std::cout << "!!! Хотя бы один класс должен быть выбран. Повторите.\n\n";
+    }
+
+    // --- Добавлять ли дельфина внутрь файлов профилей (Sub_*/)? ---
+    if (sel.profiles && sel.dolphin)
+    {
+        int r = askYesNo("Добавлять дельфина внутрь файлов профилей (Sub_*/)?");
+        if (r < 0) return;
+        sel.dolphinInProfiles = (r == 1);
+    }
+
+    DatasetParams dp;
+    dp.uniformAzimuth = true;
+    dp.azimuthDeg = SCENE_AZIMUTH_DEG;
+
+    if (sel.profiles || sel.dolphin)
+    {
+        int r = askYesNo("Равномерный азимут 0..359?  ");
+        if (r < 0) return;
+        dp.uniformAzimuth = (r == 1);
+
+        if (!dp.uniformAzimuth)
+        {
+            std::cout << "Конкретный азимут (0..359) [Enter = " << SCENE_AZIMUTH_DEG << "]: ";
+            std::string line;
+            std::getline(std::cin, line);
+            if (!line.empty())
+            {
+                try { dp.azimuthDeg = std::stof(line); }
+                catch (...) { dp.azimuthDeg = SCENE_AZIMUTH_DEG; }
+            }
+        }
+    }
+
+    dp.receiverSnrDb = SCENE_RECEIVER_SNR_DB;
+    std::cout << "SNR приёмника (dB) [Enter = " << SCENE_RECEIVER_SNR_DB << "]: ";
+    {
+        std::string line;
+        std::getline(std::cin, line);
+        if (!line.empty())
+        {
+            try { dp.receiverSnrDb = std::stof(line); }
+            catch (...) { dp.receiverSnrDb = SCENE_RECEIVER_SNR_DB; }
+        }
+    }
+
+    // --- Азимут дельфина: спрашиваем, только если он включён ---
+    if (sel.dolphin)
+    {
+        std::cout << "Азимут дельфина (0..359) [Enter = " << dp.dolphinAz << "]: ";
+        std::string line;
+        std::getline(std::cin, line);
+        if (!line.empty())
+        {
+            try { dp.dolphinAz = std::stof(line); }
+            catch (...)
+            {
+                /* оставляем дефолт */
+            }
+        }
+    }
+
+    // --- НОВОЕ: Запрос на добавление океана к чистым классам ---
+    std::cout << "Добавлять звук океана к чистым классам? [y/n, Enter = n]: ";
+    {
+        std::string line;
+        std::getline(std::cin, line);
+        char c = line.empty() ? 'n' : std::tolower(line[0]);
+        dp.mixWithOcean = (c == 'y');
+    }
+
+    int n = 0;
+    std::cout << "Сколько файлов на класс? [Enter = 10]: ";
+    std::string line;
+    std::getline(std::cin, line);
+    if (!line.empty())
+    {
+        try { n = std::stoi(line); }
+        catch (...) { n = 0; }
+    }
+    if (n <= 0) n = 10;
+
+    dp.filesPerClass = n;
+    dp.durationSec = SCENE_DURATION_SEC;
+    dp.sampleRate = fs;
+    dp.outputDir = "dataset";
+
+    DatasetGenerator gen(uca, dp, sel);
+    gen.generate();
+}
+
+// ------------------------------------------------------------
+//  main
+// ------------------------------------------------------------
+int main()
+{
+#ifdef _WIN32
+    SetConsoleOutputCP(CP_UTF8);
+    SetConsoleCP(CP_UTF8);
+#endif
+
+    std::cout << "=== hydroacoustic ===\n";
+
+    UcaGeometry uca(NUM_CHANNELS, UCA_RADIUS_M);
+    const float fs = static_cast<float>(SAMPLE_RATE);
+
+    while (true)
+    {
+        std::cout << "\n";
+        std::cout << "  1 - Сгенерировать одиночный WAV (интерактивный выбор)\n";
+        std::cout << "  2 - Сгенерировать пакетный датасет\n";
+        std::cout << "  3 - ТЕСТ: свист дельфина (моно, отдельная модель)\n";
+        std::cout << "  0 - Выход\n";
+        std::cout << "Выбор: ";
+
+        std::string choice;
+        if (!std::getline(std::cin, choice)) break;
+        if (choice == "0") break;
+
+        if (choice == "1")
+        {
+            generateSingleFiles(uca, fs);
+        }
+        else if (choice == "2")
+        {
+            generateDataset(uca, fs);
+        }
+        else if (choice == "3")
+        {
+            generateWhistleTest(fs);
+        }
+        else
+        {
+            std::cout << "Неизвестный выбор.\n";
+        }
+    }
+
+    std::cout << "Bye.\n";
+    return 0;
+}
+
+
+
+
+
+// files\deepfar\simulator\params.h
+#pragma once
+#include <cstdint>
+#include "types.h"
+
+// ============================================================
+//  ЕДИНЫЙ ИСТОЧНИК ПАРАМЕТРОВ.
+//
+//  ВСЕ ЧИСЛОВЫЕ ЗНАЧЕНИЯ — ЗДЕСЬ.
+//  Структуры данных (PropellerParams, EngineParams, OceanNoiseParams)
+//  находятся в своих заголовках. Они описывают СХЕМУ полей,
+//  а конкретные значения берутся отсюда.
+//
+//  СЕКЦИЯ 1 — фиксированные значения (эталон для одиночных WAV).
+//  СЕКЦИЯ 2 (namespace ds) — диапазоны для датасета.
+// ============================================================
+
+namespace hydro
+{
+    // ============================================================
+    //  СЕКЦИЯ 1. ФИКСИРОВАННЫЕ ЗНАЧЕНИЯ (эталон)
+    // ============================================================
+
+    // ---------- ОБЩИЕ ПАРАМЕТРЫ СЦЕНЫ ----------
+
+    constexpr int SCENE_DURATION_SEC = 5;
+    constexpr float SCENE_AZIMUTH_DEG = 45.0f;
+
+    // ---------- ШУМ ПРИЁМНИКА (глобальный, внутри Propagation) ----------
+    // Чем БОЛЬШЕ число — тем ТИШЕ шум.
+    //   +120 → шум 0 | +40 → почти чисто | +10 → заметный
+    //   0 → шум = сигнал | -10 → сигнал на грани | -40 → только шум
+    constexpr float SCENE_RECEIVER_SNR_DB = 30.0f;
+
