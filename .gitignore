@@ -1,0 +1,7 @@
+/.git/
+/.idea/
+/vendor/
+/cmake-build-debug/
+/build/
+/dataset/
+/results/
