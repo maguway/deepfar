@@ -1,3 +1,372 @@
+        void setOceanParams(const OceanNoiseParams& p) { params_.oceanParams = p; }
+
+        // Общие параметры.
+        void setParams(const SceneParams& p) { params_ = p; }
+        const SceneParams& params() const { return params_; }
+
+        // Есть ли хотя бы одна компонента.
+        bool hasAnyComponent() const
+        {
+            return !sources_.empty() || params_.oceanEnabled;
+        }
+
+        void generate(std::array<std::vector<float>, NUM_CHANNELS>& out,
+                      int numSamples,
+                      float fs,
+                      const UcaGeometry& uca);
+
+    private:
+        std::vector<std::unique_ptr<SourceModel>> sources_;
+        SceneParams params_;
+    };
+} // namespace hydro
+
+
+
+
+
+// files\deepfar\simulator\core\source_model.cpp
+#include "source_model.h"
+#include <cmath>
+#include <algorithm>
+#include <cstdio>
+#include <vector>
+
+namespace hydro
+{
+    // ------------------------------------------------------------
+    //  PropellerSubmarine
+    // ------------------------------------------------------------
+
+    PropellerSubmarine::PropellerSubmarine(const PropellerParams& p)
+        : p_(p), rng_(p.seed)
+    {
+        regeneratePhases();
+    }
+
+    void PropellerSubmarine::setParams(const PropellerParams& p)
+    {
+        p_ = p;
+        rng_.seed(p.seed);
+        regeneratePhases();
+    }
+
+    void PropellerSubmarine::reset()
+    {
+        rng_.seed(p_.seed);
+        regeneratePhases();
+    }
+
+    void PropellerSubmarine::regeneratePhases()
+    {
+        const int K = std::max(1, p_.numHarmonics);
+        harmonicPhases_.resize(K);
+        harmonicAmplitudes_.resize(K);
+
+        std::uniform_real_distribution<float> phaseDist(0.0f, TWO_PI_F);
+        for (int k = 0; k < K; ++k)
+        {
+            harmonicPhases_[k] = phaseDist(rng_);
+            // Убывание: A_k = 1 / (k+1)
+            harmonicAmplitudes_[k] = 1.0f / static_cast<float>(k + 1);
+        }
+    }
+
+    void PropellerSubmarine::generate(float* out,
+                                      int numSamples,
+                                      float fs,
+                                      int64_t sampleOffset)
+    {
+        const float f_blade = p_.bladeFreqHz();
+        const float f_mod = p_.modulationHz;
+        const float m = p_.modulationDepth;
+        const float invFs = 1.0f / fs;
+
+        // --- 1. Вычисляем амплитуду белого шума из SNR ---
+        float P_sig = 0.0f;
+        for (float A : harmonicAmplitudes_) P_sig += 0.5f * A * A;
+        P_sig *= (1.0f + 0.5f * m * m);
+
+        float P_noise = 0.0f;
+        if (p_.snrDb > 100.0f)
+        {
+            P_noise = 0.0f;
+        }
+        else if (p_.snrDb < -40.0f)
+        {
+            P_noise = P_sig * 1e4f;
+        }
+        else
+        {
+            P_noise = P_sig / std::pow(10.0f, p_.snrDb / 10.0f);
+        }
+        const float noiseAmp = std::sqrt(P_noise);
+
+        // --- 2. Кавитационный шум ---
+        // Белый шум, модулированный медленной огибающей.
+        // Простой белый, без фильтрации — как в эталонной версии.
+        const float cavAmp = p_.cavitation;
+
+        // --- 3. Генерация отсчётов ---
+        for (int n = 0; n < numSamples; ++n)
+        {
+            const int64_t globalN = sampleOffset + n;
+            const float t = static_cast<float>(globalN) * invFs;
+
+            // 3a. Сумма гармоник с модуляцией
+            float s = 0.0f;
+            for (size_t k = 0; k < harmonicAmplitudes_.size(); ++k)
+            {
+                const float fk = f_blade * static_cast<float>(k + 1);
+                const float phase = TWO_PI_F * fk * t + harmonicPhases_[k];
+                s += harmonicAmplitudes_[k] * std::sin(phase);
+            }
+
+            // Амплитудная модуляция
+            const float modFactor = 1.0f + m * std::sin(TWO_PI_F * f_mod * t);
+            s *= modFactor;
+
+            // 3b. Кавитационный шум — чистый белый
+            const float cav = gauss_(rng_) * cavAmp * 0.5f;
+
+            // 3c. Белый шум приёмника
+            const float wgn = gauss_(rng_) * noiseAmp;
+
+            out[n] = s + cav + wgn;
+        }
+    }
+
+
+    // ------------------------------------------------------------
+    //  EngineSubmarine
+    // ------------------------------------------------------------
+
+    EngineSubmarine::EngineSubmarine(const EngineParams& p)
+        : p_(p), rng_(p.seed)
+    {
+        regeneratePhases();
+    }
+
+    void EngineSubmarine::setParams(const EngineParams& p)
+    {
+        p_ = p;
+        rng_.seed(p.seed);
+        regeneratePhases();
+    }
+
+    void EngineSubmarine::reset()
+    {
+        rng_.seed(p_.seed);
+        regeneratePhases();
+    }
+
+    void EngineSubmarine::regeneratePhases()
+    {
+        const int K = std::max(1, p_.numHarmonics);
+        harmonicPhases_.resize(K);
+        harmonicAmplitudes_.resize(K);
+
+        std::uniform_real_distribution<float> phaseDist(0.0f, TWO_PI_F);
+        for (int k = 0; k < K; ++k)
+        {
+            harmonicPhases_[k] = phaseDist(rng_);
+            harmonicAmplitudes_[k] = 1.0f / static_cast<float>(k + 1);
+        }
+    }
+
+    void EngineSubmarine::generate(float* out,
+                                   int numSamples,
+                                   float fs,
+                                   int64_t sampleOffset)
+    {
+        const float f_engine = p_.engineFreqHz();
+        const float invFs = 1.0f / fs;
+
+        // --- 1. Средняя мощность сигнала (для расчёта SNR) ---
+        float P_sig = 0.0f;
+        for (float A : harmonicAmplitudes_) P_sig += 0.5f * A * A;
+        for (int r = 0; r < p_.numResonances && r < 3; ++r)
+        {
+            P_sig += 0.5f * RES_AMPS[r] * RES_AMPS[r];
+        }
+
+        // --- 2. Шум по SNR ---
+        float P_noise = 0.0f;
+        if (p_.snrDb > 100.0f)
+        {
+            P_noise = 0.0f;
+        }
+        else if (p_.snrDb < -40.0f)
+        {
+            P_noise = P_sig * 1e4f;
+        }
+        else
+        {
+            P_noise = P_sig / std::pow(10.0f, p_.snrDb / 10.0f);
+        }
+        const float noiseAmp = std::sqrt(P_noise);
+
+        // --- 3. Генерация отсчётов ---
+        for (int n = 0; n < numSamples; ++n)
+        {
+            const int64_t globalN = sampleOffset + n;
+            const float t = static_cast<float>(globalN) * invFs;
+
+            // 3a. Гармоники двигателя
+            float s = 0.0f;
+            for (size_t k = 0; k < harmonicAmplitudes_.size(); ++k)
+            {
+                const float fk = f_engine * static_cast<float>(k + 1);
+                const float phase = TWO_PI_F * fk * t + harmonicPhases_[k];
+                s += harmonicAmplitudes_[k] * std::sin(phase);
+            }
+
+            // 3b. Резонансы корпуса
+            for (int r = 0; r < p_.numResonances && r < 3; ++r)
+            {
+                s += RES_AMPS[r] * std::sin(TWO_PI_F * RES_FREQS[r] * t);
+            }
+
+            // 3c. Механический широкополосный шум — чистый белый
+            const float mech = gauss_(rng_) * p_.mechNoiseLevel * 0.3f;
+
+            // 3d. Белый шум приёмника
+            const float wgn = gauss_(rng_) * noiseAmp;
+
+            out[n] = s + mech + wgn;
+        }
+    }
+
+
+    // ============================================================
+    //  Dolphin — дельфин-афалина (Tursiops truncatus)
+    // ============================================================
+
+    Dolphin::Dolphin(const DolphinParams& p)
+        : p_(p), rng_(p.seed)
+    {
+    }
+
+    void Dolphin::setParams(const DolphinParams& p)
+    {
+        p_ = p;
+        rng_.seed(p.seed);
+    }
+
+    void Dolphin::reset()
+    {
+        rng_.seed(p_.seed);
+    }
+
+    // ------------------------------------------------------------
+    //  Генерация событий: свисты
+    //
+    //  Свист — тональный сигнал с частотной модуляцией (ЧМ).
+    //  Частота плавно меняется от f0 к f1 за время whistleDuration.
+    //  Форма ЧМ — линейная (для простоты), но с добавлением
+    //  небольшой случайности в направлении (вверх/вниз).
+    // ------------------------------------------------------------
+    std::vector<Dolphin::Whistle>
+    Dolphin::generateWhistles(int numSamples, float fs, uint32_t seed)
+    {
+        std::vector<Whistle> whistles;
+        if (p_.numWhistlesPerSec <= 0) return whistles;
+
+        std::mt19937 rng(seed);
+        std::uniform_real_distribution<float> uniform01(0.0f, 1.0f);
+        std::uniform_real_distribution<float> phaseDist(0.0f, TWO_PI_F);
+
+        const float durationSec = static_cast<float>(numSamples) / fs;
+
+        // Средний период между свистами.
+        const float meanPeriod = 1.0f / static_cast<float>(p_.numWhistlesPerSec);
+        // Джиттер ±40%.
+        const float jitterRange = 0.4f * meanPeriod;
+        std::uniform_real_distribution<float> jitterDist(-jitterRange, +jitterRange);
+
+        float t = 0.0f;
+        while (t < durationSec)
+        {
+            Whistle w;
+
+            w.sampleIndex = static_cast<int>(t * fs);
+            if (w.sampleIndex >= numSamples) break;
+
+            // Длительность свиста.
+            const float durSec = p_.whistleDurationMin +
+                uniform01(rng) * (p_.whistleDurationMax - p_.whistleDurationMin);
+            w.lengthSamples = static_cast<int>(durSec * fs);
+            if (w.sampleIndex + w.lengthSamples > numSamples)
+            {
+                w.lengthSamples = numSamples - w.sampleIndex;
+            }
+            if (w.lengthSamples <= 0) break;
+
+            // Диапазон частот свиста.
+            const float fLow = p_.whistleFreqMin;
+            const float fHigh = p_.whistleFreqMax;
+            const float fRange = fHigh - fLow;
+
+            // Направление ЧМ: 0 — восходящий, 1 — нисходящий, 2 — U-образный.
+            // Равновероятно.
+            const int type = static_cast<int>(uniform01(rng) * 3.0f);
+            if (type == 0)
+            {
+                // Восходящий: от fLow + немного к fHigh - немного.
+                w.f0 = fLow + uniform01(rng) * fRange * 0.3f;
+                w.f1 = fHigh - uniform01(rng) * fRange * 0.3f;
+            }
+            else if (type == 1)
+            {
+                // Нисходящий.
+                w.f0 = fHigh - uniform01(rng) * fRange * 0.3f;
+                w.f1 = fLow + uniform01(rng) * fRange * 0.3f;
+            }
+            else
+            {
+                // U-образный: сначала вниз, потом вверх — эмулируем
+                // через начальную и конечную частоту, близкие друг к другу.
+                // Реализуется как «сначала нисходящий, потом восходящий» —
+                // но для простоты делаем нисходящий с возвратом.
+                // В renderWhistle будем использовать нелинейную ЧМ.
+                w.f0 = fHigh - uniform01(rng) * fRange * 0.2f;
+                w.f1 = fHigh - uniform01(rng) * fRange * 0.2f;
+            }
+
+            w.phase = phaseDist(rng);
+
+            whistles.push_back(w);
+
+            // Следующий свист — через meanPeriod ± джиттер.
+            t += meanPeriod + jitterDist(rng);
+            if (t < 0.0f) t = 0.0f;
+        }
+
+        return whistles;
+    }
+
+    // ------------------------------------------------------------
+    //  Рендер одного свиста в буфер.
+    //
+    //  Сигнал: sin(2*pi * f(t) * t + phase) * envelope(t),
+    //  где f(t) меняется линейно от f0 к f1,
+    //  envelope — плавное нарастание и спад (полкосинуса).
+    //
+    //  Гармоники: добавляем numHarmonics-1 обертонов с амплитудой
+    //  1/k. Основная — 1.0.
+    // ------------------------------------------------------------
+    void Dolphin::renderWhistle(std::vector<float>& buffer,
+                                int numSamples,
+                                float fs,
+                                const Whistle& w)
+    {
+        if (w.lengthSamples <= 0) return;
+
+        const float invFs = 1.0f / fs;
+        const float durSec = static_cast<float>(w.lengthSamples) * invFs;
+
+        // Тип ЧМ: определяем по соотношению f0 и f1.
+        // Если f0 < f1 — восходящий, если f0 > f1 — нисходящий,
         // если близки — U-образный.
         // Для U-образного сделаем f(t) = f0 - depth * sin(pi * t/dur).
         const float fDiff = w.f1 - w.f0;
@@ -701,13 +1070,11 @@ namespace hydro
 
 namespace fs = std::filesystem;
 
-namespace hydro
-{
+namespace hydro {
     // ------------------------------------------------------------
     //  Заполнить OceanNoiseParams значениями по умолчанию из params.h.
     // ------------------------------------------------------------
-    static void fillOceanDefaults(OceanNoiseParams& op)
-    {
+    static void fillOceanDefaults(OceanNoiseParams &op) {
         op.level = OCEAN_LEVEL;
         op.rumbleWeight = OCEAN_RUMBLE_WEIGHT;
         op.midWeight = OCEAN_MID_WEIGHT;
@@ -763,16 +1130,14 @@ namespace hydro
         {"Sub_Medium", 7, 350.0f, 0.25f, 450.0f, 2, 0.20f, 30.0f}
     };
 
-    template <typename Channels>
-    static bool writeWavFloat32(const std::string& path,
-                                const Channels& channels,
-                                int sampleRate)
-    {
+    template<typename Channels>
+    static bool writeWavFloat32(const std::string &path,
+                                const Channels &channels,
+                                int sampleRate) {
         if (channels.empty()) return false;
         const uint16_t numChannels = static_cast<uint16_t>(channels.size());
         const size_t numSamples = channels[0].size();
-        for (const auto& ch : channels)
-        {
+        for (const auto &ch: channels) {
             if (ch.size() != numSamples) return false;
         }
 
@@ -787,8 +1152,8 @@ namespace hydro
         const uint16_t blockAlign = numChannels * (bitsPerSample / 8);
         const uint32_t riffSize = 4 + (8 + fmtChunkSize) + (8 + dataBytes);
 
-        auto writeU32 = [&](uint32_t v) { f.write(reinterpret_cast<const char*>(&v), 4); };
-        auto writeU16 = [&](uint16_t v) { f.write(reinterpret_cast<const char*>(&v), 2); };
+        auto writeU32 = [&](uint32_t v) { f.write(reinterpret_cast<const char *>(&v), 4); };
+        auto writeU16 = [&](uint16_t v) { f.write(reinterpret_cast<const char *>(&v), 2); };
 
         f.write("RIFF", 4);
         writeU32(riffSize);
@@ -805,378 +1170,54 @@ namespace hydro
         writeU32(dataBytes);
 
         std::vector<float> frame(numChannels);
-        for (size_t s = 0; s < numSamples; ++s)
-        {
-            for (uint16_t c = 0; c < numChannels; ++c)
-            {
+        for (size_t s = 0; s < numSamples; ++s) {
+            for (uint16_t c = 0; c < numChannels; ++c) {
                 frame[c] = channels[c][s];
             }
-            f.write(reinterpret_cast<const char*>(frame.data()), numChannels * 4);
+            f.write(reinterpret_cast<const char *>(frame.data()), numChannels * 4);
         }
         return true;
     }
 
     // ------------------------------------------------------------
 
-    DatasetGenerator::DatasetGenerator(const UcaGeometry& uca,
-                                       const DatasetParams& params,
-                                       const DatasetSelection& selection)
-        : uca_(uca), p_(params), sel_(selection)
-    {
+    DatasetGenerator::DatasetGenerator(const UcaGeometry &uca,
+                                       const DatasetParams &params,
+                                       const DatasetSelection &selection)
+        : uca_(uca), p_(params), sel_(selection) {
     }
 
-    std::string DatasetGenerator::makeFileName(int index, const std::string& ext)
-    {
+    std::string DatasetGenerator::makeFileName(int index, const std::string &ext) {
         std::ostringstream oss;
         oss << std::setw(4) << std::setfill('0') << index << ext;
         return oss.str();
     }
 
-    int DatasetGenerator::generateClass(
-        const std::string& className,
-        const std::function<std::unique_ptr<SourceModel>(std::mt19937&)>& sourceFactory,
-        const std::function<std::string(const SourceModel*)>& jsonExtraFields,
-        std::mt19937& rng,
-        bool useOceanNoise,
-        bool includeDolphin,
-        float dolphinAz) const
-    {
-        const fs::path classDir = fs::path(p_.outputDir) / className;
-        fs::create_directories(classDir);
-
-        const int totalSamples = static_cast<int>(p_.sampleRate) * p_.durationSec;
-        int created = 0;
-
-        std::uniform_real_distribution<float> oceanLevelDist(
-            ds::OCEAN_LEVEL_MIN, ds::OCEAN_LEVEL_MAX);
-
-        for (int i = 1; i <= p_.filesPerClass; ++i)
-        {
-            // Создаём источник (для OceanNoise — nullptr).
-            std::unique_ptr<SourceModel> source;
-            if (!useOceanNoise)
-            {
-                source = sourceFactory(rng);
-                if (!source) continue;
-            }
-
-            // Азимут источника: -1 для океана, иначе — расчёт по индексу.
-            float srcAz = AZIMUTH_OMNI;
-            if (!useOceanNoise)
-            {
-                if (p_.uniformAzimuth)
-                    srcAz = (static_cast<float>(i - 1) / p_.filesPerClass) * 360.0f;
-                else
-                    srcAz = p_.azimuthDeg;
-            }
-
-            SceneParams sp;
-            sp.soundSpeed = SOUND_SPEED_WATER;
-            sp.receiverSnrDb = p_.receiverSnrDb;
-            sp.noiseSeed = static_cast<uint32_t>(rng());
-
-            fillOceanDefaults(sp.oceanParams);
-            if (useOceanNoise)
-            {
-                sp.oceanEnabled = true;
-                sp.oceanParams.level = 0.5f + oceanLevelDist(rng) * 0.5f; // 0.5–0.8
-            }
-            else
-            {
-                sp.oceanEnabled = p_.mixWithOcean;
-                sp.oceanParams.level = oceanLevelDist(rng);
-            }
-            sp.oceanParams.seed = static_cast<uint32_t>(rng());
-
-            Scene scene;
-            scene.setParams(sp);
-            if (source)
-            {
-                source->setAzimuthDeg(srcAz);
-                scene.addSource(std::move(source));
-            }
-            if (includeDolphin)
-            {
-                DolphinWhistleTestParams ddp;
-                ddp.fStartMin = 2000.0f;
-                ddp.fStartMax = 3000.0f;
-                ddp.fEndMin = 800.0f;
-                ddp.fEndMax = 1200.0f;
-                ddp.phraseCount = 4;
-                ddp.fMaxLimit = 6000.0f;
-                ddp.harm1Db = -20.0f;
-                ddp.harm2Db = -30.0f;
-                ddp.harm3Db = -40.0f;
-                ddp.crackleLevel = 4.0f;
-                ddp.seed = static_cast<uint32_t>(rng());
-                auto dsrc = std::make_unique<DolphinWhistleSource>(ddp);
-                dsrc->setAzimuthDeg(dolphinAz);
-                scene.addSource(std::move(dsrc));
-            }
-
-            std::array<std::vector<float>, NUM_CHANNELS> channels8;
-            scene.generate(channels8, totalSamples, p_.sampleRate, uca_);
-
-            const std::string wavName = makeFileName(i, ".wav");
-            const fs::path wavPath = classDir / wavName;
-            if (!writeWavFloat32(wavPath.string(), channels8,
-                                 static_cast<int>(p_.sampleRate)))
-            {
-                std::cerr << "  [FAIL] " << wavPath << "\n";
-                continue;
-            }
-
-            std::cout << "  [" << i << "/" << p_.filesPerClass << "] "
-                << className << " #" << std::setw(4) << std::setfill('0') << i
-                << "  az=" << std::setw(6) << std::setprecision(1)
-                << std::fixed << srcAz
-                << "\u00b0";
-            if (includeDolphin)
-            {
-                std::cout << "  dolphAz=" << std::setprecision(1) << dolphinAz
-                    << "\u00b0";
-            }
-            std::cout << "  recvSNR=" << std::setprecision(1)
-                << sp.receiverSnrDb << " dB\n";
-
-            ++created;
-        }
-
-        return created;
-    }
-
-    int DatasetGenerator::generate()
-    {
-        std::cout << "\n=== Dataset generation ===\n";
-        std::cout << "  files per class: " << p_.filesPerClass << "\n";
-        std::cout << "  duration:        " << p_.durationSec << " s\n";
-        std::cout << "  sample rate:     " << p_.sampleRate << " Hz\n";
-        std::cout << "  output dir:      " << p_.outputDir << "\n\n";
-
-        fs::create_directories(p_.outputDir);
-
-        std::mt19937 rng(p_.masterSeed);
-
-        // --- Диапазоны рандомизации для дельфина ---
-        std::uniform_real_distribution<float> dolphFreqMinDist(
-            ds::DOLPHIN_WHISTLE_FREQ_MIN_MIN, ds::DOLPHIN_WHISTLE_FREQ_MIN_MAX);
-        std::uniform_real_distribution<float> dolphFreqMaxDist(
-            ds::DOLPHIN_WHISTLE_FREQ_MAX_MIN, ds::DOLPHIN_WHISTLE_FREQ_MAX_MAX);
-
-        int totalCreated = 0;
-
-        // ---- 5 профилей подлодок (Sub_Heavy ... Sub_Medium) ----
-        if (sel_.profiles)
-        {
-            for (const auto& profile : g_vesselProfiles)
-            {
-                std::uniform_real_distribution<float> propRpmJitter(0.95f, 1.05f);
-                std::uniform_real_distribution<float> engRpmJitter(0.95f, 1.05f);
-                std::uniform_real_distribution<float> cavJitter(0.9f, 1.1f);
-
-                std::cout << "--- " << profile.name << " ---\n";
-
-                totalCreated += generateClass(
-                    profile.name,
-                    [&](std::mt19937& r) -> std::unique_ptr<SourceModel>
-                    {
-                        PropellerParams pp;
-                        pp.numBlades = profile.numBlades;
-                        pp.rpm = profile.rpmProp * propRpmJitter(r);
-                        pp.cavitation = profile.cavitation * cavJitter(r);
-                        pp.depthM = PROP_DEPTH_M;
-                        pp.numHarmonics = PROP_NUM_HARMONICS;
-                        pp.modulationDepth = PROP_MODULATION_DEPTH;
-                        pp.modulationHz = PROP_MODULATION_HZ;
-                        pp.snrDb = profile.snrDb;
-                        pp.seed = static_cast<uint32_t>(r());
-
-                        EngineParams ep;
-                        ep.rpm = profile.rpmEngine * engRpmJitter(r);
-                        ep.numHarmonics = ENG_NUM_HARMONICS;
-                        ep.numResonances = profile.numResonances;
-                        ep.mechNoiseLevel = profile.mechNoiseLevel;
-                        ep.snrDb = profile.snrDb;
-                        ep.seed = static_cast<uint32_t>(r());
-
-                        return std::make_unique<SubmarineProfileSource>(pp, ep);
-                    },
-                    [profile](const SourceModel* src) -> std::string
-                    {
-                        std::ostringstream os;
-                        os << "{\n";
-                        os << "    \"vessel_class\": \"" << profile.name << "\",\n";
-                        os << "    \"num_blades\": " << profile.numBlades << ",\n";
-                        os << "    \"rpm_prop\": " << profile.rpmProp << ",\n";
-                        os << "    \"rpm_engine\": " << profile.rpmEngine << "\n";
-                        os << "  }";
-                        return os.str();
-                    },
-                    rng, false,
-                    sel_.dolphinInProfiles, // includeDolphin (только если явно включено)
-                    p_.dolphinAz); // dolphinAz
-            }
-        }
-
-        // ---- Dolphin ----
-        if (sel_.dolphin)
-        {
-            std::cout << "\n--- Dolphin ---\n";
-            totalCreated += generateClass(
-                "Dolphin",
-                [&](std::mt19937& r) -> std::unique_ptr<SourceModel>
-                {
-                    DolphinWhistleTestParams dp;
-
-                    dp.fStartMin = dolphFreqMinDist(r);
-                    dp.fStartMax = dp.fStartMin + 1000.0f;
-                    dp.fEndMin = dolphFreqMaxDist(r) * 0.4f;
-                    dp.fEndMax = dp.fEndMin + 500.0f;
-
-                    dp.phraseCount = 3 + (r() % 3);
-                    dp.fMaxLimit = 6000.0f;
-
-                    dp.harm1Db = -20.0f;
-                    dp.harm2Db = -30.0f;
-                    dp.harm3Db = -40.0f;
-
-                    dp.crackleLevel = 4.0f;
-
-                    dp.seed = static_cast<uint32_t>(r());
-
-                    return std::make_unique<DolphinWhistleSource>(dp);
-                },
-                [](const SourceModel* src) -> std::string
-                {
-                    const auto* p = dynamic_cast<const DolphinWhistleSource*>(src);
-                    if (!p) return "{}";
-                    const auto& dp = p->params();
-                    std::ostringstream os;
-                    os << "{\n";
-                    os << "    \"f_start_min\": " << std::fixed << std::setprecision(1) << dp.fStartMin << ",\n";
-                    os << "    \"f_start_max\": " << std::setprecision(1) << dp.fStartMax << ",\n";
-                    os << "    \"f_end_min\": " << std::setprecision(1) << dp.fEndMin << ",\n";
-                    os << "    \"f_end_max\": " << std::setprecision(1) << dp.fEndMax << ",\n";
-                    os << "    \"phrase_count\": " << dp.phraseCount << ",\n";
-                    os << "    \"seed\": " << dp.seed << "\n";
-                    os << "  }";
-                    return os.str();
-                },
-                rng, false);
-        }
-
-        // ---- OceanNoise ----
-        if (sel_.ocean)
-        {
-            std::cout << "\n--- OceanNoise ---\n";
-            totalCreated += generateClass(
-                "OceanNoise",
-                [](std::mt19937&) -> std::unique_ptr<SourceModel> { return nullptr; },
-                [](const SourceModel*) -> std::string
-                {
-                    return "{\n    \"_note\": \"ocean noise only, no active source\"\n  }";
-                },
-                rng, true);
-        }
-
-        // ---- Сводный labels.json ----
-        writeLabelsFile();
-
-        // ---- _schema.json ----
-        writeSchemaFile();
-
-        std::cout << "\nTotal created: " << totalCreated << " WAV files.\n";
-        std::cout << "Output: " << p_.outputDir << "\n";
-        return totalCreated;
-    }
-
-    void DatasetGenerator::writeSchemaFile() const
-    {
-        const fs::path path = fs::path(p_.outputDir) / "_schema.json";
-        std::ofstream f(path);
-        if (!f) return;
-
-        f << "{\n";
-        f << "  \"_description\": \"hydroacoustic dataset. Each sample = 8-ch float32 WAV + JSON metadata.\",\n";
-        f << "  \"_format_version\": \"2.0\",\n\n";
-        f <<
-            "  \"class\": \"ML class name: Sub_Heavy | Sub_Fast | Sub_Stealth | Sub_Rusty | Sub_Medium | Dolphin | OceanNoise\",\n";
-        f <<
-            "  \"sources\": \"array of active sources; each = { class, azimuth_deg }. OceanNoise has empty sources.\",\n";
-        f << "  \"azimuth_deg\": \"source azimuth, degrees 0..359.9 (per source)\",\n";
-        f << "  \"sample_rate\": \"WAV sample rate, Hz\",\n";
-        f << "  \"duration_sec\": \"sample duration, seconds\",\n";
-        f << "  \"num_channels\": \"WAV channel count (= 8)\",\n";
-        f << "  \"receiver_snr_db\": \"receiver noise SNR, dB\",\n\n";
-        f << "  \"params_SubmarineProfile\": {\n";
-        f << "    \"vessel_class\": \"profile name\",\n";
-        f << "    \"num_blades\": \"blade count\",\n";
-        f << "    \"rpm_prop\": \"propeller shaft rpm\",\n";
-        f << "    \"rpm_engine\": \"engine rpm\"\n";
-        f << "  },\n\n";
-        f << "  \"params_Dolphin\": {\n";
-        f << "    \"f_start_min\": \"whistle start freq lower bound, Hz\",\n";
-        f << "    \"f_start_max\": \"whistle start freq upper bound, Hz\",\n";
-        f << "    \"f_end_min\": \"whistle end freq lower bound, Hz\",\n";
-        f << "    \"f_end_max\": \"whistle end freq upper bound, Hz\",\n";
-        f << "    \"phrase_count\": \"whistle phrases per sample\",\n";
-        f << "    \"seed\": \"rng seed\"\n";
-        f << "  },\n\n";
-        f << "  \"params_OceanNoise\": {\n";
-        f << "    \"_note\": \"ocean noise only, no active source\"\n";
-        f << "  }\n";
-        f << "}\n";
-    }
-
     // ------------------------------------------------------------
-    //  Сводный файл меток labels.json.
-    //
-    //  Формат: массив "files", для каждого файла — массив "sources"
-    //  (даже если источник один). Это сразу готово к multi-source.
-    //
-    //  Для одиночных классов "sources" содержит один элемент:
-    //    { "class": "Sub_Heavy", "azimuth_deg": 45.0 }
-    //  Для OceanNoise — "sources": [] (нет активных источников),
-    //  а сам файл — класс OceanNoise.
+    //  Создать источник по имени класса.
+    //  Подлодки — из g_vesselProfiles (5 профилей), с джиттером RPM/кавитации.
+    //  Dolphin — DolphinWhistleSource с разумными параметрами.
+    //  OceanNoise — nullptr (океан добавляется отдельно, всегда).
     // ------------------------------------------------------------
-    void DatasetGenerator::writeLabelsFile() const
-    {
-        const fs::path path = fs::path(p_.outputDir) / "labels.json";
-        std::ofstream f(path);
-        if (!f) return;
+    std::unique_ptr<SourceModel>
+    DatasetGenerator::makeSource(const std::string &className,
+                                 std::mt19937 &rng) const {
+        std::uniform_real_distribution<float> propRpmJitter(0.95f, 1.05f);
+        std::uniform_real_distribution<float> engRpmJitter(0.95f, 1.05f);
+        std::uniform_real_distribution<float> cavJitter(0.9f, 1.1f);
 
-        f << "{\n";
-        f << "  \"version\": \"2.0\",\n";
-        f << "  \"dataset_dir\": \"" << p_.outputDir << "\",\n";
-        f << "  \"files_per_class\": " << p_.filesPerClass << ",\n";
-        f << "  \"sample_rate\": " << static_cast<int>(p_.sampleRate) << ",\n";
-        f << "  \"duration_sec\": " << p_.durationSec << ",\n";
-        f << "  \"receiver_snr_db\": " << std::fixed << std::setprecision(2)
-            << p_.receiverSnrDb << ",\n";
-        f << "  \"files\": [\n";
+        if (className == "Dolphin") {
+            // Диапазоны из ds:: — как в legacy generate().
+            std::uniform_real_distribution<float> fMinDist(
+                ds::DOLPHIN_WHISTLE_FREQ_MIN_MIN, ds::DOLPHIN_WHISTLE_FREQ_MIN_MAX);
+            std::uniform_real_distribution<float> fMaxDist(
+                ds::DOLPHIN_WHISTLE_FREQ_MAX_MIN, ds::DOLPHIN_WHISTLE_FREQ_MAX_MAX);
 
-        bool first = true;
-
-        // Один класс: className, isOmni (true для OceanNoise — нет источников),
-        // withDolphin (true для профилей, когда sel_.dolphin == true).
-        auto scanClass = [&](const std::string& className,
-                             bool isOmni,
-                             bool withDolphin)
-        {
-            const fs::path classDir = fs::path(p_.outputDir) / className;
-            if (!fs::exists(classDir)) return;
-
-            for (int i = 1; i <= p_.filesPerClass; ++i)
-            {
-                const fs::path wavPath = classDir / makeFileName(i, ".wav");
-                if (!fs::exists(wavPath)) continue;
-
-                float az = 0.0f;
-                if (!isOmni)
-                {
-                    if (p_.uniformAzimuth)
-                        az = (static_cast<float>(i - 1) / p_.filesPerClass) * 360.0f;
-                    else
-                        az = p_.azimuthDeg;
-                }
-
+            DolphinWhistleTestParams dp;
+            dp.fStartMin = fMinDist(rng);
+            dp.fStartMax = dp.fStartMin + 1000.0f;
+            dp.fEndMin = fMaxDist(rng) * 0.4f;
+            dp.fEndMax = dp.fEndMin + 500.0f;
+            dp.phraseCount = 3 + static_cast<int>(rng() % 3);
+            dp.fMaxLimit = 6000.0f;
+            dp.harm1Db = -20.0f;

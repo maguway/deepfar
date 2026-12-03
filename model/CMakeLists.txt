@@ -54,6 +54,7 @@ add_library(model_core STATIC
         src/net.cpp
         src/dataset.cpp
         src/eval.cpp
+        src/hungarian.cpp
 )
 
 target_include_directories(model_core PUBLIC
@@ -83,7 +84,9 @@ add_executable(train src/train.cpp)
 target_link_libraries(train PRIVATE model_core)
 
 # --- analyze.exe ---
-add_executable(analyze src/analyze.cpp)
+add_executable(analyze src/analyze.cpp
+        include/hungarian.h
+        src/hungarian.cpp)
 target_link_libraries(analyze PRIVATE model_core)
 
 # --- eval.exe ---

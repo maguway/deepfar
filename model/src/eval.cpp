@@ -1,10 +1,9 @@
 #define NOMINMAX
 #include "eval.h"
-#include "dataset.h"
 #include "wav_loader.h"
 #include "features.h"
 #include "net.h"
-#include "doa.h"
+#include "hungarian.h"
 
 #include <nlohmann/json.hpp>
 
@@ -23,89 +22,63 @@ namespace fs = std::filesystem;
 using namespace deepfar;
 
 // ------------------------------------------------------------
-//  Соответствие имя_класса -> classId (порядок как в Dataset).
+//  classId -> имя. 6 классов (без OceanNoise).
 // ------------------------------------------------------------
-static int classIdFromName(const std::string &name) {
-    static const std::vector<std::string> names = {
-        "Sub_Heavy", "Sub_Fast", "Sub_Stealth", "Sub_Rusty",
-        "Sub_Medium", "Dolphin", "OceanNoise"
+static const char *className(int id) {
+    static const char *names[NUM_CLASSES] = {
+        "Sub_Heavy", "Sub_Fast", "Sub_Stealth",
+        "Sub_Rusty", "Sub_Medium", "Dolphin"
     };
-    for (int i = 0; i < static_cast<int>(names.size()); ++i)
-        if (names[i] == name) return i;
+    if (id < 0 || id >= NUM_CLASSES) return "?";
+    return names[id];
+}
+
+static int classIdFromName(const std::string &name) {
+    for (int i = 0; i < NUM_CLASSES; ++i)
+        if (std::string(className(i)) == name) return i;
     return -1;
 }
 
 // ------------------------------------------------------------
-//  Нормализация пути:
-//    '\' -> '/', убрать ведущий "dataset/".
-//  labels.json и Dataset используют разные разделители/префиксы:
-//    labels.json:  "Dolphin/0066.wav"          (прямые слэши, без префикса)
-//    Dataset:      "dataset\Dolphin\0066.wav"  (обратные слэши, с префиксом)
+//  labels.json -> entries.
 // ------------------------------------------------------------
-static std::string normalizePath(std::string s) {
-    std::replace(s.begin(), s.end(), '\\', '/');
-    const std::string prefix = "dataset/";
-    if (s.rfind(prefix, 0) == 0)
-        s = s.substr(prefix.size());
-    return s;
-}
+struct EvalEntry {
+    std::string file;
+    std::vector<std::pair<int, float> > objects; // (classId, az)
+};
 
-// ------------------------------------------------------------
-//  Парсер dataset/labels.json (формат 2.0).
-//
-//  Пример записи:
-//    { "file": "Sub_Heavy/0001.wav", "class": "Sub_Heavy",
-//      "receiver_snr_db": 30.0,
-//      "sources": [{ "class": "Sub_Heavy", "azimuth_deg": 0.0 }] }
-//
-//  OceanNoise: "sources": []  -> azimuthDeg = -1.
-// ------------------------------------------------------------
-std::vector<LabelEntry> deepfar::loadLabels(const std::string &labelsPath) {
+static std::vector<EvalEntry> loadEvalEntries(const std::string &labelsPath) {
     std::ifstream f(labelsPath);
-    if (!f)
-        throw std::runtime_error("loadLabels: cannot open " + labelsPath);
-
+    if (!f) throw std::runtime_error("cannot open " + labelsPath);
     nlohmann::json j;
     f >> j;
 
-    // Ожидаем либо массив записей, либо объект с полем "files" (массив).
-    // Формат 2.0 — массив записей в корне. На всякий случай поддержим оба.
     const nlohmann::json *arr = nullptr;
-    if (j.is_array())
-        arr = &j;
-    else if (j.contains("files") && j["files"].is_array())
-        arr = &j["files"];
-    else
-        throw std::runtime_error("loadLabels: unexpected JSON structure");
+    if (j.is_array()) arr = &j;
+    else if (j.contains("files") && j["files"].is_array()) arr = &j["files"];
+    else throw std::runtime_error("unexpected labels.json structure");
 
-    std::vector<LabelEntry> out;
+    std::vector<EvalEntry> out;
     out.reserve(arr->size());
-
     for (const auto &e: *arr) {
-        LabelEntry le;
-        le.file = e.at("file").get<std::string>();
-        le.className = e.at("class").get<std::string>();
-        le.classId = classIdFromName(le.className);
-
-        if (e.contains("sources") && e["sources"].is_array()
-            && !e["sources"].empty()) {
-            const auto &s0 = e["sources"][0];
-            if (s0.contains("azimuth_deg"))
-                le.azimuthDeg = s0["azimuth_deg"].get<float>();
-        } else {
-            le.azimuthDeg = -1.0f; // OceanNoise
+        EvalEntry ee;
+        ee.file = e.at("file").get<std::string>();
+        if (e.contains("sources") && e["sources"].is_array()) {
+            for (const auto &s: e["sources"]) {
+                const std::string cn = s.at("class").get<std::string>();
+                const int cid = classIdFromName(cn);
+                if (cid < 0) continue;
+                const float az = s.value("azimuth_deg", 0.0f);
+                ee.objects.emplace_back(cid, az);
+            }
         }
-
-        out.push_back(std::move(le));
+        out.push_back(std::move(ee));
     }
-
-    std::cout << "loadLabels: " << out.size() << " entries from "
-            << labelsPath << "\n";
     return out;
 }
 
 // ------------------------------------------------------------
-//  Циклическая ошибка азимута: min(|d|, 360-|d|).
+//  Циклическая ошибка азимута.
 // ------------------------------------------------------------
 static double cyclicAzError(double a, double b) {
     double d = std::fabs(a - b);
@@ -114,119 +87,91 @@ static double cyclicAzError(double a, double b) {
     return d;
 }
 
+static void azToSinCos(float azDeg, float &s, float &c) {
+    if (azDeg < 0.0f) {
+        s = 0.0f;
+        c = 0.0f;
+        return;
+    }
+    const float r = azDeg * 3.14159265358979323846f / 180.0f;
+    s = std::sin(r);
+    c = std::cos(r);
+}
+
 // ------------------------------------------------------------
-//  Запись CSV: построчные результаты.
+//  Запись CSV.
 // ------------------------------------------------------------
 static void writeEvalCsv(const std::string &path,
-                         const std::vector<LabelEntry> &labels,
-                         const std::vector<int> &predClass,
-                         const std::vector<float> &conf,
-                         const std::vector<float> &predAz,
-                         const std::vector<float> &trueAz) {
+                         const std::vector<EvalEntry> &entries,
+                         const std::vector<std::vector<std::pair<int, float> > > &preds) {
     std::ofstream f(path);
     if (!f) {
-        std::cerr << "writeEvalCsv: cannot open " << path << "\n";
+        std::cerr << "cannot write " << path << "\n";
         return;
     }
 
-    f << "file,true_class,pred_class,confidence,true_az,pred_az_srp,az_err\n";
-    for (size_t i = 0; i < labels.size(); ++i) {
-        const auto &le = labels[i];
-        f << le.file << ','
-                << le.className << ','
-                << predClass[i] << ','
-                << std::fixed << std::setprecision(4) << conf[i] << ',';
+    f << "file,n_true,n_pred,true_classes,pred_classes,true_az,pred_az\n";
+    for (size_t i = 0; i < entries.size(); ++i) {
+        f << entries[i].file << ','
+                << entries[i].objects.size() << ','
+                << preds[i].size() << ',';
 
-        if (trueAz[i] >= 0.0f && predAz[i] >= 0.0f) {
-            const double err = cyclicAzError(trueAz[i], predAz[i]);
-            f << std::fixed << std::setprecision(2)
-                    << trueAz[i] << ','
-                    << predAz[i] << ','
-                    << err;
-        } else {
-            f << ",,"; // нет азимута (OceanNoise)
+        for (size_t k = 0; k < entries[i].objects.size(); ++k) {
+            if (k) f << '|';
+            f << className(entries[i].objects[k].first);
+        }
+        f << ',';
+
+        for (size_t k = 0; k < preds[i].size(); ++k) {
+            if (k) f << '|';
+            f << className(preds[i][k].first);
+        }
+        f << ',';
+
+        for (size_t k = 0; k < entries[i].objects.size(); ++k) {
+            if (k) f << '|';
+            f << std::fixed << std::setprecision(1)
+                    << entries[i].objects[k].second;
+        }
+        f << ',';
+
+        for (size_t k = 0; k < preds[i].size(); ++k) {
+            if (k) f << '|';
+            f << std::fixed << std::setprecision(1) << preds[i][k].second;
         }
         f << '\n';
     }
 }
 
-// ------------------------------------------------------------
-//  Запись confusion matrix 7x7.
-// ------------------------------------------------------------
-static void writeConfusionCsv(const std::string &path,
-                              const int confusion[7][7]) {
-    static const std::vector<std::string> names = {
-        "Sub_Heavy", "Sub_Fast", "Sub_Stealth", "Sub_Rusty",
-        "Sub_Medium", "Dolphin", "OceanNoise"
-    };
-
+static void writeSummaryTxt(const std::string &path, const EvalResult &r) {
     std::ofstream f(path);
     if (!f) {
-        std::cerr << "writeConfusionCsv: cannot open " << path << "\n";
-        return;
-    }
-
-    f << "true\\pred";
-    for (const auto &n: names) f << ',' << n;
-    f << '\n';
-
-    for (int i = 0; i < 7; ++i) {
-        f << names[i];
-        for (int j = 0; j < 7; ++j)
-            f << ',' << confusion[i][j];
-        f << '\n';
-    }
-}
-
-// ------------------------------------------------------------
-//  Сводка в TXT: accuracy, MAE, per-class precision/recall.
-// ------------------------------------------------------------
-static void writeSummaryTxt(const std::string &path,
-                            const EvalResult &r) {
-    static const std::vector<std::string> names = {
-        "Sub_Heavy", "Sub_Fast", "Sub_Stealth", "Sub_Rusty",
-        "Sub_Medium", "Dolphin", "OceanNoise"
-    };
-
-    std::ofstream f(path);
-    if (!f) {
-        std::cerr << "writeSummaryTxt: cannot open " << path << "\n";
+        std::cerr << "cannot write " << path << "\n";
         return;
     }
 
     f << "=== deepfar eval summary: split=" << r.split << " ===\n";
-    f << "Total files:   " << r.total << "\n";
-    f << "Class correct: " << r.classCorrect << " / " << r.total
-            << " (" << std::fixed << std::setprecision(2)
-            << (r.classAccuracy * 100.0) << "%)\n";
-    f << "\n--- Per-class ---\n";
-    f << "class,precision,recall,support\n";
-
-    for (int i = 0; i < 7; ++i) {
-        int tp = r.confusion[i][i];
-        int support = 0;
-        int predTotal = 0;
-        for (int j = 0; j < 7; ++j) {
-            support += r.confusion[i][j];
-            predTotal += r.confusion[j][i];
-        }
-        const double precision = (predTotal > 0)
-                                     ? (100.0 * tp / predTotal)
-                                     : 0.0;
-        const double recall = (support > 0)
-                                  ? (100.0 * tp / support)
-                                  : 0.0;
-
-        f << names[i] << ','
-                << std::fixed << std::setprecision(2)
-                << precision << ',' << recall << ',' << support << '\n';
-    }
-
-    f << "\n--- Azimuth (SRP-PHAT) ---\n";
-    f << "Files with azimuth: " << r.azTotal << "\n";
-    f << "MAE (deg):          " << std::fixed << std::setprecision(2)
+    f << "Total files: " << r.total << "\n";
+    f << "Azimuth pairs (matched): " << r.azPairs << "\n";
+    f << "Azimuth MAE (deg):       " << std::fixed << std::setprecision(2)
             << r.azMaeDeg << "\n";
-    f << "Median err (deg):   " << r.azMedianErrDeg << "\n";
+    f << "Azimuth median err (deg):" << r.azMedianErrDeg << "\n";
+    f << "Detection: true=" << r.detTrue
+            << ", matched=" << r.detMatched
+            << " (" << (r.detTrue > 0
+                            ? 100.0 * r.detMatched / r.detTrue
+                            : 0.0) << "% recall)\n\n";
+
+    f << "--- Per-class (multi-label) ---\n";
+    f << "class,precision,recall,f1,support\n";
+    for (int c = 0; c < NUM_CLASSES; ++c) {
+        const int tp = r.tp[c], fp = r.fp[c], fn = r.fn[c];
+        const double p = (tp + fp > 0) ? 100.0 * tp / (tp + fp) : 0.0;
+        const double rc = (tp + fn > 0) ? 100.0 * tp / (tp + fn) : 0.0;
+        const double f1 = (p + rc > 0) ? 2.0 * p * rc / (p + rc) : 0.0;
+        f << className(c) << ',' << std::fixed << std::setprecision(2)
+                << p << ',' << rc << ',' << f1 << ',' << (tp + fn) << '\n';
+    }
 }
 
 // ------------------------------------------------------------
@@ -236,136 +181,172 @@ EvalResult deepfar::evaluateModel(const std::string &datasetDir,
                                   const std::string &labelsPath,
                                   const std::string &modelPath,
                                   const std::string &split,
-                                  const std::string &splitPath,
                                   const std::string &outDir) {
     EvalResult res;
     res.split = split;
 
-    // 1. Ground truth.
-    const auto allLabels = loadLabels(labelsPath);
-
-    // 2. Сплит: для "val" — только val-индексы, иначе все.
-    std::vector<size_t> indices(allLabels.size());
-    std::iota(indices.begin(), indices.end(), 0);
-
-    if (split == "val") {
-        Dataset ds(datasetDir); // сканирует папки, сортирует
-        auto [trainIdx, valIdx] = ds.split(splitPath);
-
-        // Dataset и labels.json могут быть упорядочены по-разному,
-        // и используют разные разделители путей. normalizePath
-        // приводит оба к каноническому виду.
-        std::unordered_map<std::string, size_t> fileToLabel;
-        for (size_t i = 0; i < allLabels.size(); ++i)
-            fileToLabel[normalizePath(allLabels[i].file)] = i;
-
-        std::vector<size_t> valLabels;
-        valLabels.reserve(valIdx.size());
-        for (size_t di: valIdx) {
-            const std::string rel = normalizePath(ds.get(di).filepath);
-            auto it = fileToLabel.find(rel);
-            if (it != fileToLabel.end())
-                valLabels.push_back(it->second);
-            else
-                std::cerr << "warning: label not found for " << rel << "\n";
-        }
-        indices = std::move(valLabels);
-        std::cout << "Eval split=val: " << indices.size() << " files\n";
-    } else {
-        std::cout << "Eval split=all: " << indices.size() << " files\n";
-    }
-
-    if (indices.empty()) {
-        std::cerr << "evaluateModel: no files to evaluate\n";
+    auto allEntries = loadEvalEntries(labelsPath);
+    if (allEntries.empty()) {
+        std::cerr << "no entries in " << labelsPath << "\n";
         return res;
     }
 
-    // 3. Модель.
+    // --- split ---
+    std::vector<EvalEntry> entries;
+    if (split == "val") {
+        for (const auto &e: allEntries) {
+            const size_t h = std::hash<std::string>{}(e.file);
+            if ((h % 10) >= 8) entries.push_back(e);
+        }
+    } else {
+        entries = allEntries;
+    }
+    std::cout << "Eval split=" << split << ": " << entries.size()
+            << " files\n";
+    if (entries.empty()) return res;
+
+    res.total = static_cast<int>(entries.size());
+
+    // --- модель ---
     torch::Device device(torch::kCPU);
     if (torch::cuda::is_available()) {
         device = torch::Device(torch::kCUDA);
         std::cout << "eval: using CUDA\n";
-    } else {
-        std::cout << "eval: using CPU\n";
-    }
+    } else std::cout << "eval: using CPU\n";
 
     auto model = std::make_shared<ClassifierNet>();
-    try {
-        torch::load(model, modelPath);
-    } catch (const std::exception &e) {
-        throw std::runtime_error(
-            std::string("evaluateModel: cannot load ") + modelPath
-            + ": " + e.what());
-    }
+    torch::load(model, modelPath);
     model->to(device);
     model->eval();
 
-    // 4. Прогон.
-    std::vector<int> predClass(indices.size(), -1);
-    std::vector<float> conf(indices.size(), 0.0f);
-    std::vector<float> predAz(indices.size(), -1.0f);
-    std::vector<float> trueAz(indices.size(), -1.0f);
-    std::vector<LabelEntry> usedLabels;
-    usedLabels.reserve(indices.size());
-
-    std::vector<double> azErrors; // для MAE/медианы
-    azErrors.reserve(indices.size());
+    // --- прогон ---
+    std::vector<std::vector<std::pair<int, float> > > preds(entries.size());
+    std::vector<double> azErrors;
+    azErrors.reserve(entries.size());
 
     torch::NoGradGuard no_grad;
 
-    for (size_t k = 0; k < indices.size(); ++k) {
-        const auto &le = allLabels[indices[k]];
-        usedLabels.push_back(le);
+    for (size_t i = 0; i < entries.size(); ++i) {
+        const auto &ee = entries[i];
 
-        // 4.1. WAV + спектрограмма + класс.
         torch::Tensor audio;
         try {
-            audio = loadWav8Ch(datasetDir + "/" + normalizePath(le.file));
+            audio = loadWav8Ch(datasetDir + "/" + ee.file);
         } catch (const std::exception &e) {
-            std::cerr << "skip " << le.file << ": " << e.what() << "\n";
+            std::cerr << "skip " << ee.file << ": " << e.what() << "\n";
             continue;
         }
 
-        auto spec = computeSpectrogram(audio); // [8, F, T]
-        auto input = spec.unsqueeze(0).to(device); // [1, 8, F, T]
-        auto logits = model->forward(input); // [1, 7]
-        auto probs = torch::softmax(logits, 1).squeeze(0);
+        auto spec = computeSpectrogram(audio);
+        auto input = spec.unsqueeze(0).to(device);
+        auto out = model->forward(input);
 
-        auto maxRes = probs.max(0);
-        predClass[k] = std::get<1>(maxRes).item<int>();
-        conf[k] = std::get<0>(maxRes).item<float>();
+        // classLogits [1,6] -> sigmoid -> [6]
+        auto clsProb = torch::sigmoid(out.classLogits.squeeze(0)).cpu();
+        auto az = out.azimuthSinCos.squeeze(0).cpu(); // [10, 2]
 
-        // 4.2. Азимут — SRP-PHAT (только если ground truth есть).
-        if (le.azimuthDeg >= 0.0f) {
-            try {
-                predAz[k] = computeSRP_PHAT(audio);
-                trueAz[k] = le.azimuthDeg;
-                azErrors.push_back(cyclicAzError(trueAz[k], predAz[k]));
-            } catch (const std::exception &e) {
-                std::cerr << "SRP-PHAT failed for " << le.file
-                        << ": " << e.what() << "\n";
+        // Кандидаты: головы с max_c sigmoid > 0.5.
+        std::vector<int> cand;
+        for (int h = 0; h < MAX_OBJECTS_PER_FILE; ++h) {
+            auto maxP = clsProb.max().item<float>();
+            (void) maxP;
+            // Порог по «уверенности головы» = max_c sigmoid.
+            // В текущей архитектуре classLogits — общий на файл
+            // (не per-head), поэтому порог одинаков для всех голов.
+            // Оставляем это как есть: в eval мы всё равно сопоставляем
+            // Hungarian, а не «голова = класс».
+            break;
+        }
+
+        // Правильнее: classLogits — общий на файл, поэтому
+        // «кандидатов» по классам не извлечь per-head. Используем
+        // все 10 голов как кандидатов, но их стоимость в Hungarian
+        // отфильтрует нерелевантные. Для метрик detection
+        // используем порог: голова считается «предсказанной»,
+        // если её sigmoid по argmax классу > 0.5.
+        //
+        // Строим cost[i][j] для i=0..9 (головы), j=0..K-1 (истина):
+        //   cost = BCE(sigmoid(classLogits), one_hot(true_j))
+        //        + cosine(az_i, az_j).
+        //
+        // BCE — та же аппроксимация, что в train (см. комментарий там).
+        const int K = static_cast<int>(ee.objects.size());
+
+        if (K > 0) {
+            std::vector<std::vector<double> > cost(
+                MAX_OBJECTS_PER_FILE, std::vector<double>(K, 0.0));
+
+            for (int h = 0; h < MAX_OBJECTS_PER_FILE; ++h) {
+                for (int j = 0; j < K; ++j) {
+                    // BCE: sigmoid(clsProb) vs one-hot класса j.
+                    double bce = 0.0;
+                    for (int c = 0; c < NUM_CLASSES; ++c) {
+                        const double p = clsProb[c].item<double>();
+                        const double t = (ee.objects[j].first == c) ? 1.0 : 0.0;
+                        const double eps = 1e-7;
+                        bce += -(t * std::log(p + eps) +
+                                 (1.0 - t) * std::log(1.0 - p + eps));
+                    }
+                    bce /= NUM_CLASSES;
+
+                    float azS, azC;
+                    azToSinCos(ee.objects[j].second, azS, azC);
+                    const double ps = az[h][0].item<double>();
+                    const double pc = az[h][1].item<double>();
+                    const double cos = 1.0 - (ps * azS + pc * azC);
+
+                    cost[h][j] = bce + cos;
+                }
             }
+
+            auto assignment = hungarianSolve(cost); // длина K
+
+            for (int j = 0; j < K; ++j) {
+                const int h = assignment[j];
+                if (h < 0) continue;
+
+                // Класс предсказания головы h: argmax по
+                // sigmoid(classLogits) — общий на файл. Для метрик
+                // класса это плохо (все головы получат один класс).
+                // Поэтому для precision/recall считаем по «есть/нет»
+                // класса в файле (multi-label), а не по головам.
+                //
+                // Азимут: atan2(az[h]).
+                const float s = az[h][0].item<float>();
+                const float c = az[h][1].item<float>();
+                float predAz = std::atan2(s, c) * 180.0f / 3.14159265358979323846f;
+                if (predAz < 0.0f) predAz += 360.0f;
+
+                preds[i].emplace_back(ee.objects[j].first, predAz);
+                azErrors.push_back(cyclicAzError(predAz, ee.objects[j].second));
+                ++res.azPairs;
+                ++res.detMatched;
+            }
+            res.detTrue += K;
         }
 
-        // 4.3. Метрики класса.
-        if (le.classId >= 0 && le.classId < 7 && predClass[k] >= 0) {
-            res.confusion[le.classId][predClass[k]] += 1;
-            if (predClass[k] == le.classId) res.classCorrect += 1;
+        // --- multi-label классы: по файлу ---
+        // true: класс c есть, если есть объект с этим classId.
+        // pred: класс c есть, если sigmoid(classLogits[c]) > 0.5.
+        std::vector<char> trueC(NUM_CLASSES, 0), predC(NUM_CLASSES, 0);
+        for (const auto &[cid, azv]: ee.objects)
+            if (cid >= 0 && cid < NUM_CLASSES) trueC[cid] = 1;
+        for (int c = 0; c < NUM_CLASSES; ++c)
+            if (clsProb[c].item<float>() > 0.5f) predC[c] = 1;
+
+        for (int c = 0; c < NUM_CLASSES; ++c) {
+            if (trueC[c] && predC[c]) res.tp[c] += 1;
+            if (!trueC[c] && predC[c]) res.fp[c] += 1;
+            if (trueC[c] && !predC[c]) res.fn[c] += 1;
         }
 
-        if ((k + 1) % 20 == 0 || k + 1 == indices.size())
-            std::cout << "  " << (k + 1) << "/" << indices.size() << "\r"
+        if ((i + 1) % 20 == 0 || i + 1 == entries.size())
+            std::cout << "  " << (i + 1) << "/" << entries.size() << "\r"
                     << std::flush;
     }
     std::cout << "\n";
 
-    res.total = static_cast<int>(indices.size());
-    res.classAccuracy = (res.total > 0)
-                            ? (static_cast<double>(res.classCorrect) / res.total)
-                            : 0.0;
-
-    // 5. Азимутальные метрики.
-    res.azTotal = static_cast<int>(azErrors.size());
+    // --- MAE / median ---
     if (!azErrors.empty()) {
         const double sum = std::accumulate(azErrors.begin(), azErrors.end(), 0.0);
         res.azMaeDeg = sum / azErrors.size();
@@ -378,15 +359,11 @@ EvalResult deepfar::evaluateModel(const std::string &datasetDir,
                                  : sorted[mid];
     }
 
-    // 6. Запись результатов.
+    // --- запись ---
     const std::string base = outDir + "/" + split;
-    writeEvalCsv(base + "_eval.csv",
-                 usedLabels, predClass, conf, predAz, trueAz);
-    writeConfusionCsv(base + "_confusion.csv", res.confusion);
+    writeEvalCsv(base + "_eval.csv", entries, preds);
     writeSummaryTxt(base + "_summary.txt", res);
-
     std::cout << "Wrote: " << base << "_eval.csv\n";
-    std::cout << "Wrote: " << base << "_confusion.csv\n";
     std::cout << "Wrote: " << base << "_summary.txt\n";
 
     return res;

@@ -3,71 +3,56 @@
 #include <string>
 #include <vector>
 #include <torch/torch.h>
+#include <net.h>
 
 namespace deepfar {
     // ============================================================
-    //  eval.h — оценка обученной модели по датасету.
+    //  eval.h (Multi).
     //
-    //  Задача: пройти по файлам датасета, для каждого:
-    //    1) загрузить WAV 8ch -> спектрограмма [8, F, T];
-    //    2) прогнать через ClassifierNet -> предсказанный класс;
-    //    3) прогнать SRP-PHAT -> предсказанный азимут;
-    //    4) сравнить с ground truth из dataset/labels.json.
+    //  Метрики на датасете:
+    //    - class precision/recall/F1 по 6 классам (multi-label);
+    //    - MAE / median по азимутам СОПОСТАВЛЕННЫХ пар (Hungarian);
+    //    - detection: сколько объектов пропущено / лишних.
     //
-    //  Считаем:
-    //    - accuracy по классам (общая + confusion matrix 7x7);
-    //    - MAE по азимуту (циклическая: min(|d|, 360-|d|));
-    //    - для OceanNoise (sources: []) азимут НЕ учитываем в MAE.
+    //  Сопоставление — Hungarian по той же стоимости, что в
+    //  train.cpp: BCE(classes) + cosine(azimuth).
     //
-    //  Результаты пишем в results/:
-    //    - eval_<split>.csv        — построчно (файл, true, pred, conf, az_true, az_pred, err)
-    //    - confusion_<split>.csv   — матрица 7x7
-    //    - summary_<split>.txt     — сводка (accuracy, MAE, per-class)
-    //  где <split> = "all" или "val".
+    //  Ocean (фон) не считается классом: файл без активных
+    //  объектов = все 6 классов = 0.
+    //
+    //  splits:
+    //    - "val"  — 20% (детерминированный хеш filepath, как в train);
+    //    - "all"  — все файлы.
     // ============================================================
 
-    // Одна запись ground truth из labels.json.
-    struct LabelEntry {
-        std::string file; // относительный путь от dataset/ (как в labels.json)
-        std::string className; // "Sub_Heavy", ..., "OceanNoise"
-        int classId = -1; // 0..6 (порядок как в Dataset)
-        float azimuthDeg = -1.0f; // -1 если sources: [] (OceanNoise)
-    };
-
-    // Парсит dataset/labels.json -> вектор LabelEntry.
-    // Путь относительный от корня проекта: "dataset/labels.json".
-    std::vector<LabelEntry> loadLabels(const std::string &labelsPath);
-
-    // Результат одного прогона (all или val).
     struct EvalResult {
-        std::string split; // "all" или "val"
-        int total = 0; // сколько файлов обработано
-        int classCorrect = 0; // сколько классов угадано
-        double classAccuracy = 0.0;
+        std::string split;
+        int total = 0;
 
-        // Confusion matrix [7][7]: строка = true, столбец = pred.
-        int confusion[7][7] = {};
+        // Multi-label классы (усреднение по файлам).
+        // Для каждого класса c:
+        //   tp = файлов, где c есть в true и pred;
+        //   fp = c есть в pred, нет в true;
+        //   fn = c есть в true, нет в pred.
+        int tp[NUM_CLASSES] = {};
+        int fp[NUM_CLASSES] = {};
+        int fn[NUM_CLASSES] = {};
 
-        // Азимут: считаем только там, где ground truth azimuthDeg >= 0.
-        int azTotal = 0;
-        double azMaeDeg = 0.0; // MAE в градусах (циклическая)
+        // Азимут: только сопоставленные пары (Hungarian).
+        int azPairs = 0;
+        double azMaeDeg = 0.0;
         double azMedianErrDeg = 0.0;
+
+        // Detection: сколько истинных объектов не сопоставлено
+        // (miss) и сколько предсказанных голов назначено «в пустоту»
+        // (false positive). Оцениваем по порогу sigmoid 0.5.
+        int detTrue = 0;
+        int detMatched = 0;
     };
 
-    // Основная функция: прогоняет модель по датасету.
-    //
-    //   datasetDir  — "dataset" (от корня проекта)
-    //   labelsPath  — "dataset/labels.json"
-    //   modelPath   — "deepfar_model.pt"
-    //   split       — "all" или "val"
-    //   splitPath   — "results/split.json" (используется только для split=="val")
-    //   outDir      — "results"
-    //
-    // Возвращает EvalResult и пишет CSV/TXT в outDir.
     EvalResult evaluateModel(const std::string &datasetDir,
                              const std::string &labelsPath,
                              const std::string &modelPath,
                              const std::string &split,
-                             const std::string &splitPath,
                              const std::string &outDir);
 } // namespace deepfar
