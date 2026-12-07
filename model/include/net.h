@@ -1,7 +1,8 @@
 #pragma once
 #include <torch/torch.h>
 
-namespace deepfar {
+namespace deepfar
+{
     // ============================================================
     //  ClassifierNet (Multi, per-head).
     //
@@ -30,19 +31,23 @@ namespace deepfar {
     constexpr int NUM_CLASSES = 6;
     constexpr int MAX_OBJECTS_PER_FILE = 10;
 
-    struct NetOutput {
+    struct NetOutput
+    {
         torch::Tensor classLogits; // [B, 10, 6]
         torch::Tensor azimuthSinCos; // [B, 10, 2]
     };
 
-    struct ClassifierNet : torch::nn::Module {
+    struct ClassifierNet : torch::nn::Module
+    {
         ClassifierNet();
 
         NetOutput forward(torch::Tensor x);
 
-    private:
-        torch::nn::Sequential features{nullptr};
-        torch::nn::Linear classHead{nullptr}; // [128 -> 10*6 = 60]
-        torch::nn::Linear azimuthHead{nullptr}; // [128 -> 10*2 = 20]
+    public:
+        torch::nn::Conv2d conv1{nullptr};
+        torch::nn::Conv2d conv2{nullptr};
+        torch::nn::Conv2d conv3{nullptr};
+        torch::nn::Linear classifier{nullptr};
+        torch::nn::Linear azimuthHead{nullptr};
     };
 } // namespace deepfar

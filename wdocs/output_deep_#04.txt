@@ -1,3 +1,109 @@
+        //   Меньше → короче, резче. Больше → длиннее, мягче.
+        //   1.0 мс — резко. 5.0 мс — мягко.
+        float cracklePulseDurMinMs = 1.0f;
+
+        // Длительность ОДНОГО импульса — МАКСИМУМ (мс).
+        //   Каждый импульс получает случайную длительность
+        //   в диапазоне [Min, Max].
+        float cracklePulseDurMaxMs = 3.0f;
+
+        // С какого момента фразы начинается стрёкот (доля 0..1).
+        //   0.40 = с 40% длительности фразы до её конца.
+        //   Меньше → длиннее стрёкот. Больше → короче.
+        float crackleStartU = 0.40f;
+
+        // Плавность входа стрёкота (доля 0..1).
+        //   0.10 = 10% от длительности серии — на плавный вход.
+        //   Больше → мягче вход. Меньше → резче.
+        float crackleRiseFrac = 0.10f;
+
+        // Плавность выхода стрёкота (доля 0..1).
+        //   0.20 = 20% от длительности серии — на плавный выход.
+        float crackleFallFrac = 0.20f;
+
+        // --- СТАРЫЕ ПАРАМЕТРЫ (не используются, оставлены для совместимости) ---
+        int crackleClickMin = 15;
+        int crackleClickMax = 30;
+        float crackleIntervalMinMs = 10.0f;
+        float crackleIntervalMaxMs = 30.0f;
+        float crackleDurMinMs = 0.5f;
+        float crackleDurMaxMs = 1.5f;
+        float crackleFreqMin = 1000.0f;
+        float crackleFreqMax = 3000.0f;
+        int crackleEchoCount = 2;
+        float crackleEchoDelayMs = 400.0f;
+        float crackleEchoGainDb = -60.0f;
+
+        // --- Шум моря ---
+        float seaNoiseLevel = 0.004f;
+        float seaNoiseHP = 2000.0f;
+        float seaNoiseAmDepth = 0.3f;
+        float seaNoiseAmHz = 0.15f;
+
+        uint32_t seed = 77777;
+    };
+
+    class DolphinWhistleTest
+    {
+    public:
+        explicit DolphinWhistleTest(const DolphinWhistleTestParams& p = {});
+        void setParams(const DolphinWhistleTestParams& p);
+        const DolphinWhistleTestParams& params() const { return p_; }
+        void generate(float* out, int numSamples);
+
+    private:
+        DolphinWhistleTestParams p_;
+        std::mt19937 rng_;
+        std::normal_distribution<float> gauss_{0.0f, 1.0f};
+
+        struct Phrase
+        {
+            int sampleStart = 0;
+            int lengthSamples = 0;
+            float fStart = 2500.0f;
+            float fEnd = 1000.0f;
+            float phase = 0.0f;
+            bool hasCrackle = false;
+            PhraseShape shape = PhraseShape::Descending;
+            std::vector<float> fInstTrace;
+        };
+
+        void renderPhrase(std::vector<float>& buffer, int numSamples,
+                          Phrase& ph);
+        void renderEchoForPhrase(std::vector<float>& buffer, int numSamples,
+                                 const Phrase& ph);
+        void renderCrackleForPhrase(std::vector<float>& buffer, int numSamples,
+                                    const Phrase& ph);
+        void renderSeaNoise(std::vector<float>& buffer, int numSamples);
+    };
+} // namespace hydro
+
+
+
+
+
+// files\deepfar\simulator\core\ocean_noise.cpp
+#include "ocean_noise.h"
+#include "math_constants.h"
+#include <cmath>
+#include <algorithm>
+
+namespace hydro
+{
+    // ============================================================
+    //  Вспомогательные: фильтры и огибающие.
+    // ============================================================
+    namespace
+    {
+        // ------------------------------------------------------------
+        //  State Variable Filter (Chamberlin). Стабильнее biquad
+        //  на краях диапазона, даёт сразу LP/BP/HP выходы.
+        //
+        //  f  = 2*sin(pi * fc / fs) — нормированная частота
+        //  q  = 1/Q                — затухание
+        //
+        //  Коэффициенты пересчитываются при set().
+        // ------------------------------------------------------------
         struct SVF
         {
             float f = 0.1f;
@@ -1092,124 +1198,3 @@ namespace hydro
         }
 
         // 1. Обнулить выход.
-        for (int ch = 0; ch < NUM_CHANNELS; ++ch)
-            out[ch].assign(numSamples, 0.0f);
-
-        // 2. Каждый источник — отдельно через Propagation со СВОИМ азимутом.
-        //    Шум приёмника здесь ОТКЛЮЧЁН (receiverSnrDb > 100): он будет
-        //    добавлен один раз на всю сцену, после сложения.
-        std::vector<float> mono(numSamples, 0.0f);
-        std::array<std::vector<float>, NUM_CHANNELS> tmp8;
-
-        for (auto& src : sources_)
-        {
-            std::fill(mono.begin(), mono.end(), 0.0f);
-            src->reset();
-            src->generate(mono.data(), numSamples, fs, 0);
-
-            Propagation::Params pp;
-            pp.azimuthDeg = src->azimuthDeg(); // <--- азимут ИСТОЧНИКА
-            pp.soundSpeed = params_.soundSpeed;
-            pp.receiverSnrDb = 1000.0f; // шум отключён здесь
-            pp.noiseSeed = params_.noiseSeed;
-
-            Propagation prop(pp);
-            prop.propagate(mono, numSamples, fs, uca, tmp8);
-
-            for (int ch = 0; ch < NUM_CHANNELS; ++ch)
-                for (int n = 0; n < numSamples; ++n)
-                    out[ch][n] += tmp8[ch][n];
-        }
-
-        // 3. Шум приёмника — ОДИН раз на всю сцену.
-        //    Амплитуда — от RMS текущего микса (как раньше в Propagation).
-        if (params_.receiverSnrDb <= 100.0f)
-        {
-            float rmsSignal = 0.0f;
-            for (int ch = 0; ch < NUM_CHANNELS; ++ch)
-                for (int n = 0; n < numSamples; ++n)
-                    rmsSignal += out[ch][n] * out[ch][n];
-            rmsSignal = std::sqrt(rmsSignal /
-                static_cast<float>(NUM_CHANNELS * numSamples));
-
-            const float noiseRms = rmsSignal *
-                std::pow(10.0f, -params_.receiverSnrDb / 20.0f);
-
-            std::mt19937 rngNoise(params_.noiseSeed);
-            std::normal_distribution<float> gauss(0.0f, 1.0f);
-
-            for (int ch = 0; ch < NUM_CHANNELS; ++ch)
-                for (int n = 0; n < numSamples; ++n)
-                    out[ch][n] += gauss(rngNoise) * noiseRms;
-        }
-
-        // 4. Шум океана.
-        if (params_.oceanEnabled && params_.oceanParams.level > 0.0f)
-        {
-            OceanNoise ocean(params_.oceanParams);
-            ocean.addTo(out, numSamples, fs, uca, params_.soundSpeed);
-        }
-
-        // 5. Нормализация по пику: гарантируем, что пик не превышает 0.95.
-        {
-            float maxAbs = 0.0f;
-            for (int ch = 0; ch < NUM_CHANNELS; ++ch)
-                for (int n = 0; n < numSamples; ++n)
-                {
-                    const float a = std::fabs(out[ch][n]);
-                    if (a > maxAbs) maxAbs = a;
-                }
-
-            if (maxAbs > 0.95f)
-            {
-                const float gain = 0.95f / maxAbs;
-                for (int ch = 0; ch < NUM_CHANNELS; ++ch)
-                    for (int n = 0; n < numSamples; ++n)
-                        out[ch][n] *= gain;
-            }
-        }
-    }
-} // namespace hydro
-
-
-
-
-
-// files\deepfar\simulator\core\scene.h
-#pragma once
-#include "types.h"
-#include "uca_geometry.h"
-#include "source_model.h"
-#include "ocean_noise.h"
-#include "propagation.h"
-#include <array>
-#include <memory>
-#include <vector>
-
-namespace hydro
-{
-    struct SceneParams
-    {
-        float distanceM = 100.0f;
-        float soundSpeed = SOUND_SPEED_WATER;
-        float receiverSnrDb = 30.0f;
-        uint32_t noiseSeed = 42;
-
-        // --- Шум океана (отдельная компонента) ---
-        bool oceanEnabled = false;
-        OceanNoiseParams oceanParams;
-    };
-
-    class Scene
-    {
-    public:
-        Scene() = default;
-
-        // Добавить пространственный источник (винт, двигатель, ...).
-        void addSource(std::unique_ptr<SourceModel> src);
-
-        // Очистить все источники.
-        void clearSources();
-
-        // Включить/выключить шум океана.
-        void setOceanEnabled(bool enabled) { params_.oceanEnabled = enabled; }

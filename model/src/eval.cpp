@@ -22,7 +22,7 @@ namespace fs = std::filesystem;
 using namespace deepfar;
 
 // ------------------------------------------------------------
-//  classId -> имя. 6 классов (без OceanNoise).
+//  Классы.
 // ------------------------------------------------------------
 static const char *className(int id) {
     static const char *names[NUM_CLASSES] = {
@@ -78,7 +78,7 @@ static std::vector<EvalEntry> loadEvalEntries(const std::string &labelsPath) {
 }
 
 // ------------------------------------------------------------
-//  Циклическая ошибка азимута.
+//  Утилиты.
 // ------------------------------------------------------------
 static double cyclicAzError(double a, double b) {
     double d = std::fabs(a - b);
@@ -99,11 +99,12 @@ static void azToSinCos(float azDeg, float &s, float &c) {
 }
 
 // ------------------------------------------------------------
-//  Запись CSV.
+//  CSV.
 // ------------------------------------------------------------
-static void writeEvalCsv(const std::string &path,
-                         const std::vector<EvalEntry> &entries,
-                         const std::vector<std::vector<std::pair<int, float> > > &preds) {
+static void writeEvalCsv(
+    const std::string &path,
+    const std::vector<EvalEntry> &entries,
+    const std::vector<std::vector<std::pair<int, float> > > &preds) {
     std::ofstream f(path);
     if (!f) {
         std::cerr << "cannot write " << path << "\n";
@@ -204,7 +205,6 @@ EvalResult deepfar::evaluateModel(const std::string &datasetDir,
     std::cout << "Eval split=" << split << ": " << entries.size()
             << " files\n";
     if (entries.empty()) return res;
-
     res.total = static_cast<int>(entries.size());
 
     // --- модель ---
@@ -219,7 +219,6 @@ EvalResult deepfar::evaluateModel(const std::string &datasetDir,
     model->to(device);
     model->eval();
 
-    // --- прогон ---
     std::vector<std::vector<std::pair<int, float> > > preds(entries.size());
     std::vector<double> azErrors;
     azErrors.reserve(entries.size());
@@ -241,47 +240,24 @@ EvalResult deepfar::evaluateModel(const std::string &datasetDir,
         auto input = spec.unsqueeze(0).to(device);
         auto out = model->forward(input);
 
-        // classLogits [1,6] -> sigmoid -> [6]
+        // Per-head: classLogits [1, 10, 6] -> sigmoid -> [10, 6]
         auto clsProb = torch::sigmoid(out.classLogits.squeeze(0)).cpu();
         auto az = out.azimuthSinCos.squeeze(0).cpu(); // [10, 2]
 
-        // Кандидаты: головы с max_c sigmoid > 0.5.
-        std::vector<int> cand;
-        for (int h = 0; h < MAX_OBJECTS_PER_FILE; ++h) {
-            auto maxP = clsProb.max().item<float>();
-            (void) maxP;
-            // Порог по «уверенности головы» = max_c sigmoid.
-            // В текущей архитектуре classLogits — общий на файл
-            // (не per-head), поэтому порог одинаков для всех голов.
-            // Оставляем это как есть: в eval мы всё равно сопоставляем
-            // Hungarian, а не «голова = класс».
-            break;
-        }
-
-        // Правильнее: classLogits — общий на файл, поэтому
-        // «кандидатов» по классам не извлечь per-head. Используем
-        // все 10 голов как кандидатов, но их стоимость в Hungarian
-        // отфильтрует нерелевантные. Для метрик detection
-        // используем порог: голова считается «предсказанной»,
-        // если её sigmoid по argmax классу > 0.5.
-        //
-        // Строим cost[i][j] для i=0..9 (головы), j=0..K-1 (истина):
-        //   cost = BCE(sigmoid(classLogits), one_hot(true_j))
-        //        + cosine(az_i, az_j).
-        //
-        // BCE — та же аппроксимация, что в train (см. комментарий там).
         const int K = static_cast<int>(ee.objects.size());
 
+        // --- Hungarian по per-head ---
+        std::vector<int> assignment; // длина K, assignment[j] = i
         if (K > 0) {
             std::vector<std::vector<double> > cost(
                 MAX_OBJECTS_PER_FILE, std::vector<double>(K, 0.0));
 
             for (int h = 0; h < MAX_OBJECTS_PER_FILE; ++h) {
                 for (int j = 0; j < K; ++j) {
-                    // BCE: sigmoid(clsProb) vs one-hot класса j.
+                    // BCE: sigmoid(logit_h[c]) vs one-hot класса j.
                     double bce = 0.0;
                     for (int c = 0; c < NUM_CLASSES; ++c) {
-                        const double p = clsProb[c].item<double>();
+                        const double p = clsProb[h][c].item<double>();
                         const double t = (ee.objects[j].first == c) ? 1.0 : 0.0;
                         const double eps = 1e-7;
                         bce += -(t * std::log(p + eps) +
@@ -293,46 +269,57 @@ EvalResult deepfar::evaluateModel(const std::string &datasetDir,
                     azToSinCos(ee.objects[j].second, azS, azC);
                     const double ps = az[h][0].item<double>();
                     const double pc = az[h][1].item<double>();
-                    const double cos = 1.0 - (ps * azS + pc * azC);
+                    const double cosDist = (1.0 - (ps * azS + pc * azC)) * 0.5;
 
-                    cost[h][j] = bce + cos;
+                    cost[h][j] = bce + cosDist;
                 }
             }
 
-            auto assignment = hungarianSolve(cost); // длина K
-
-            for (int j = 0; j < K; ++j) {
-                const int h = assignment[j];
-                if (h < 0) continue;
-
-                // Класс предсказания головы h: argmax по
-                // sigmoid(classLogits) — общий на файл. Для метрик
-                // класса это плохо (все головы получат один класс).
-                // Поэтому для precision/recall считаем по «есть/нет»
-                // класса в файле (multi-label), а не по головам.
-                //
-                // Азимут: atan2(az[h]).
-                const float s = az[h][0].item<float>();
-                const float c = az[h][1].item<float>();
-                float predAz = std::atan2(s, c) * 180.0f / 3.14159265358979323846f;
-                if (predAz < 0.0f) predAz += 360.0f;
-
-                preds[i].emplace_back(ee.objects[j].first, predAz);
-                azErrors.push_back(cyclicAzError(predAz, ee.objects[j].second));
-                ++res.azPairs;
-                ++res.detMatched;
-            }
-            res.detTrue += K;
+            assignment = hungarianSolve(cost);
         }
 
-        // --- multi-label классы: по файлу ---
+        // --- Собираем предсказания для сопоставленных пар ---
+        for (int j = 0; j < K; ++j) {
+            const int h = (j < static_cast<int>(assignment.size()))
+                              ? assignment[j]
+                              : -1;
+            if (h < 0) continue;
+
+            // Класс головы h: argmax sigmoid(logit_h).
+            int predCls = 0;
+            double best = -1.0;
+            for (int c = 0; c < NUM_CLASSES; ++c) {
+                const double p = clsProb[h][c].item<double>();
+                if (p > best) {
+                    best = p;
+                    predCls = c;
+                }
+            }
+
+            const float s = az[h][0].item<float>();
+            const float c = az[h][1].item<float>();
+            float predAz = std::atan2(s, c) * 180.0f / 3.14159265358979323846f;
+            if (predAz < 0.0f) predAz += 360.0f;
+
+            preds[i].emplace_back(predCls, predAz);
+            azErrors.push_back(cyclicAzError(predAz, ee.objects[j].second));
+            ++res.azPairs;
+            ++res.detMatched;
+        }
+        res.detTrue += K;
+
+        // --- multi-label классы по файлу ---
         // true: класс c есть, если есть объект с этим classId.
-        // pred: класс c есть, если sigmoid(classLogits[c]) > 0.5.
+        // pred: класс c «предсказан», если хотя бы одна голова
+        //       имеет sigmoid(logit[c]) > 0.5.
         std::vector<char> trueC(NUM_CLASSES, 0), predC(NUM_CLASSES, 0);
         for (const auto &[cid, azv]: ee.objects)
             if (cid >= 0 && cid < NUM_CLASSES) trueC[cid] = 1;
-        for (int c = 0; c < NUM_CLASSES; ++c)
-            if (clsProb[c].item<float>() > 0.5f) predC[c] = 1;
+
+        for (int h = 0; h < MAX_OBJECTS_PER_FILE; ++h)
+            for (int c = 0; c < NUM_CLASSES; ++c)
+                if (clsProb[h][c].item<float>() > 0.5f)
+                    predC[c] = 1;
 
         for (int c = 0; c < NUM_CLASSES; ++c) {
             if (trueC[c] && predC[c]) res.tp[c] += 1;

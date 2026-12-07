@@ -1,3 +1,100 @@
+        {"Sub_Rusty", 6, 200.0f, 0.35f, 250.0f, 3, 0.40f, 20.0f},
+
+        // 5. Средняя ПЛ: золотая середина.
+        {"Sub_Medium", 7, 350.0f, 0.25f, 450.0f, 2, 0.20f, 30.0f}
+    };
+
+    template<typename Channels>
+    static bool writeWavFloat32(const std::string &path,
+                                const Channels &channels,
+                                int sampleRate) {
+        if (channels.empty()) return false;
+        const uint16_t numChannels = static_cast<uint16_t>(channels.size());
+        const size_t numSamples = channels[0].size();
+        for (const auto &ch: channels) {
+            if (ch.size() != numSamples) return false;
+        }
+
+        std::ofstream f(path, std::ios::binary);
+        if (!f) return false;
+
+        const uint32_t dataBytes = static_cast<uint32_t>(numSamples * numChannels * 4);
+        const uint32_t fmtChunkSize = 16;
+        const uint16_t audioFormat = 3;
+        const uint16_t bitsPerSample = 32;
+        const uint32_t byteRate = sampleRate * numChannels * (bitsPerSample / 8);
+        const uint16_t blockAlign = numChannels * (bitsPerSample / 8);
+        const uint32_t riffSize = 4 + (8 + fmtChunkSize) + (8 + dataBytes);
+
+        auto writeU32 = [&](uint32_t v) { f.write(reinterpret_cast<const char *>(&v), 4); };
+        auto writeU16 = [&](uint16_t v) { f.write(reinterpret_cast<const char *>(&v), 2); };
+
+        f.write("RIFF", 4);
+        writeU32(riffSize);
+        f.write("WAVE", 4);
+        f.write("fmt ", 4);
+        writeU32(fmtChunkSize);
+        writeU16(audioFormat);
+        writeU16(numChannels);
+        writeU32(sampleRate);
+        writeU32(byteRate);
+        writeU16(blockAlign);
+        writeU16(bitsPerSample);
+        f.write("data", 4);
+        writeU32(dataBytes);
+
+        std::vector<float> frame(numChannels);
+        for (size_t s = 0; s < numSamples; ++s) {
+            for (uint16_t c = 0; c < numChannels; ++c) {
+                frame[c] = channels[c][s];
+            }
+            f.write(reinterpret_cast<const char *>(frame.data()), numChannels * 4);
+        }
+        return true;
+    }
+
+    // ------------------------------------------------------------
+
+    DatasetGenerator::DatasetGenerator(const UcaGeometry &uca,
+                                       const DatasetParams &params,
+                                       const DatasetSelection &selection)
+        : uca_(uca), p_(params), sel_(selection) {
+    }
+
+    std::string DatasetGenerator::makeFileName(int index, const std::string &ext) {
+        std::ostringstream oss;
+        oss << std::setw(4) << std::setfill('0') << index << ext;
+        return oss.str();
+    }
+
+    // ------------------------------------------------------------
+    //  Создать источник по имени класса.
+    //  Подлодки — из g_vesselProfiles (5 профилей), с джиттером RPM/кавитации.
+    //  Dolphin — DolphinWhistleSource с разумными параметрами.
+    //  OceanNoise — nullptr (океан добавляется отдельно, всегда).
+    // ------------------------------------------------------------
+    std::unique_ptr<SourceModel>
+    DatasetGenerator::makeSource(const std::string &className,
+                                 std::mt19937 &rng) const {
+        std::uniform_real_distribution<float> propRpmJitter(0.95f, 1.05f);
+        std::uniform_real_distribution<float> engRpmJitter(0.95f, 1.05f);
+        std::uniform_real_distribution<float> cavJitter(0.9f, 1.1f);
+
+        if (className == "Dolphin") {
+            // Диапазоны из ds:: — как в legacy generate().
+            std::uniform_real_distribution<float> fMinDist(
+                ds::DOLPHIN_WHISTLE_FREQ_MIN_MIN, ds::DOLPHIN_WHISTLE_FREQ_MIN_MAX);
+            std::uniform_real_distribution<float> fMaxDist(
+                ds::DOLPHIN_WHISTLE_FREQ_MAX_MIN, ds::DOLPHIN_WHISTLE_FREQ_MAX_MAX);
+
+            DolphinWhistleTestParams dp;
+            dp.fStartMin = fMinDist(rng);
+            dp.fStartMax = dp.fStartMin + 1000.0f;
+            dp.fEndMin = fMaxDist(rng) * 0.4f;
+            dp.fEndMax = dp.fEndMin + 500.0f;
+            dp.phraseCount = 3 + static_cast<int>(rng() % 3);
+            dp.fMaxLimit = 6000.0f;
+            dp.harm1Db = -20.0f;
             dp.harm2Db = -30.0f;
             dp.harm3Db = -40.0f;
             dp.crackleLevel = 4.0f;

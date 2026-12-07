@@ -1,3 +1,117 @@
+        if (c == 'q' || c == '0') return -1;
+    }
+}
+
+// ------------------------------------------------------------
+//  Сборка сцены по выбору пользователя + генерация WAV.
+//  (Легаси-режим "1", не меняется.)
+// ------------------------------------------------------------
+static void runCustomScene(const UcaGeometry &uca, float fs) {
+    std::cout << "\n=== Сборка сцены ===\n";
+
+    bool useProp = false;
+    bool useEng = false;
+    bool useDolphin = false;
+    bool useOcean = false;
+
+    while (true) {
+        int r = askYesNo("Включить ВИНТ?      ");
+        if (r < 0) return;
+        useProp = (r == 1);
+
+        r = askYesNo("Включить ДВИГАТЕЛЬ? ");
+        if (r < 0) return;
+        useEng = (r == 1);
+
+        r = askYesNo("Включить ДЕЛЬФИНА?  ");
+        if (r < 0) return;
+        useDolphin = (r == 1);
+
+        r = askYesNo("Включить ШУМ ОКЕАНА?");
+        if (r < 0) return;
+        useOcean = (r == 1);
+
+        if (useProp || useEng || useDolphin || useOcean) break;
+        std::cout << "!!! Нужна хотя бы одна компонента. Повторите.\n\n";
+    }
+
+    bool mixOcean = false;
+    {
+        int r = askYesNo("Добавлять звук океана к чистым классам?");
+        if (r < 0) return;
+        mixOcean = (r == 1);
+    }
+
+    float azimuth = SCENE_AZIMUTH_DEG;
+    if (useProp || useEng || useDolphin) {
+        std::cout << "Азимут (0..359) [Enter = " << SCENE_AZIMUTH_DEG << "]: ";
+        std::string line;
+        std::getline(std::cin, line);
+        if (!line.empty()) {
+            try { azimuth = std::stof(line); } catch (...) { azimuth = SCENE_AZIMUTH_DEG; }
+        }
+    }
+
+    float recvSnr = SCENE_RECEIVER_SNR_DB;
+    std::cout << "SNR приёмника (dB) [Enter = " << SCENE_RECEIVER_SNR_DB << "]: ";
+    {
+        std::string line;
+        std::getline(std::cin, line);
+        if (!line.empty()) {
+            try { recvSnr = std::stof(line); } catch (...) { recvSnr = SCENE_RECEIVER_SNR_DB; }
+        }
+    }
+
+    float dolphinAz = azimuth;
+    if (useDolphin) {
+        std::cout << "Азимут дельфина (0..359) [Enter = " << azimuth << "]: ";
+        std::string line;
+        std::getline(std::cin, line);
+        if (!line.empty()) {
+            try { dolphinAz = std::stof(line); } catch (...) { dolphinAz = azimuth; }
+        }
+    }
+
+    const int totalSamples = static_cast<int>(fs) * SCENE_DURATION_SEC;
+
+    SceneParams baseSp;
+    baseSp.soundSpeed = SOUND_SPEED_WATER;
+    baseSp.receiverSnrDb = recvSnr;
+    baseSp.noiseSeed = 42;
+    baseSp.oceanEnabled = false;
+
+    auto fillOceanParams = [](OceanNoiseParams &op) {
+        op.level = OCEAN_LEVEL;
+        op.rumbleWeight = OCEAN_RUMBLE_WEIGHT;
+        op.midWeight = OCEAN_MID_WEIGHT;
+        op.hissWeight = OCEAN_HISS_WEIGHT;
+        op.rumbleSlope = OCEAN_RUMBLE_SLOPE;
+        op.midSlope = OCEAN_MID_SLOPE;
+        op.hissSlope = OCEAN_HISS_SLOPE;
+        op.spikeRate = OCEAN_SPIKE_RATE;
+        op.spikeAmp = OCEAN_SPIKE_AMP;
+        op.spikeSpatialFrac = OCEAN_SPIKE_SPATIAL_FRAC;
+        op.dropTauMinMs = OCEAN_DROP_TAU_MIN_MS;
+        op.dropTauMaxMs = OCEAN_DROP_TAU_MAX_MS;
+        op.bubbleTauMinMs = OCEAN_BUBBLE_TAU_MIN_MS;
+        op.bubbleTauMaxMs = OCEAN_BUBBLE_TAU_MAX_MS;
+        op.bubbleFreqStartMin = OCEAN_BUBBLE_F0_MIN;
+        op.bubbleFreqStartMax = OCEAN_BUBBLE_F0_MAX;
+        op.bubbleFreqEndMin = OCEAN_BUBBLE_F1_MIN;
+        op.bubbleFreqEndMax = OCEAN_BUBBLE_F1_MAX;
+        op.clickTauMinMs = OCEAN_CLICK_TAU_MIN_MS;
+        op.clickTauMaxMs = OCEAN_CLICK_TAU_MAX_MS;
+        op.echoCount = OCEAN_ECHO_COUNT;
+        op.echoDelayMinMs = OCEAN_ECHO_DELAY_MIN_MS;
+        op.echoDelayMaxMs = OCEAN_ECHO_DELAY_MAX_MS;
+        op.echoGainMin = OCEAN_ECHO_GAIN_MIN;
+        op.echoGainMax = OCEAN_ECHO_GAIN_MAX;
+        op.echoAzSpreadDeg = OCEAN_ECHO_AZ_SPREAD_DEG;
+        op.waveRate = OCEAN_WAVE_RATE;
+        op.waveAmp = OCEAN_WAVE_AMP;
+        op.waveDurationMinS = OCEAN_WAVE_DURATION_MIN_S;
+        op.waveDurationMaxS = OCEAN_WAVE_DURATION_MAX_S;
+        op.waveSpatialFrac = OCEAN_WAVE_SPATIAL_FRAC;
         op.modulationDepth = OCEAN_MODULATION_DEPTH;
         op.modulationHz = OCEAN_MODULATION_HZ;
         op.seed = OCEAN_SEED;
@@ -1185,109 +1299,3 @@ namespace hydro
 
         // Длительность ОДНОГО импульса (щелчка) — МИНИМУМ (мс).
         //   Это — «как долго звучит каждый щелчок».
-        //   Меньше → короче, резче. Больше → длиннее, мягче.
-        //   1.0 мс — резко. 5.0 мс — мягко.
-        float cracklePulseDurMinMs = 1.0f;
-
-        // Длительность ОДНОГО импульса — МАКСИМУМ (мс).
-        //   Каждый импульс получает случайную длительность
-        //   в диапазоне [Min, Max].
-        float cracklePulseDurMaxMs = 3.0f;
-
-        // С какого момента фразы начинается стрёкот (доля 0..1).
-        //   0.40 = с 40% длительности фразы до её конца.
-        //   Меньше → длиннее стрёкот. Больше → короче.
-        float crackleStartU = 0.40f;
-
-        // Плавность входа стрёкота (доля 0..1).
-        //   0.10 = 10% от длительности серии — на плавный вход.
-        //   Больше → мягче вход. Меньше → резче.
-        float crackleRiseFrac = 0.10f;
-
-        // Плавность выхода стрёкота (доля 0..1).
-        //   0.20 = 20% от длительности серии — на плавный выход.
-        float crackleFallFrac = 0.20f;
-
-        // --- СТАРЫЕ ПАРАМЕТРЫ (не используются, оставлены для совместимости) ---
-        int crackleClickMin = 15;
-        int crackleClickMax = 30;
-        float crackleIntervalMinMs = 10.0f;
-        float crackleIntervalMaxMs = 30.0f;
-        float crackleDurMinMs = 0.5f;
-        float crackleDurMaxMs = 1.5f;
-        float crackleFreqMin = 1000.0f;
-        float crackleFreqMax = 3000.0f;
-        int crackleEchoCount = 2;
-        float crackleEchoDelayMs = 400.0f;
-        float crackleEchoGainDb = -60.0f;
-
-        // --- Шум моря ---
-        float seaNoiseLevel = 0.004f;
-        float seaNoiseHP = 2000.0f;
-        float seaNoiseAmDepth = 0.3f;
-        float seaNoiseAmHz = 0.15f;
-
-        uint32_t seed = 77777;
-    };
-
-    class DolphinWhistleTest
-    {
-    public:
-        explicit DolphinWhistleTest(const DolphinWhistleTestParams& p = {});
-        void setParams(const DolphinWhistleTestParams& p);
-        const DolphinWhistleTestParams& params() const { return p_; }
-        void generate(float* out, int numSamples);
-
-    private:
-        DolphinWhistleTestParams p_;
-        std::mt19937 rng_;
-        std::normal_distribution<float> gauss_{0.0f, 1.0f};
-
-        struct Phrase
-        {
-            int sampleStart = 0;
-            int lengthSamples = 0;
-            float fStart = 2500.0f;
-            float fEnd = 1000.0f;
-            float phase = 0.0f;
-            bool hasCrackle = false;
-            PhraseShape shape = PhraseShape::Descending;
-            std::vector<float> fInstTrace;
-        };
-
-        void renderPhrase(std::vector<float>& buffer, int numSamples,
-                          Phrase& ph);
-        void renderEchoForPhrase(std::vector<float>& buffer, int numSamples,
-                                 const Phrase& ph);
-        void renderCrackleForPhrase(std::vector<float>& buffer, int numSamples,
-                                    const Phrase& ph);
-        void renderSeaNoise(std::vector<float>& buffer, int numSamples);
-    };
-} // namespace hydro
-
-
-
-
-
-// files\deepfar\simulator\core\ocean_noise.cpp
-#include "ocean_noise.h"
-#include "math_constants.h"
-#include <cmath>
-#include <algorithm>
-
-namespace hydro
-{
-    // ============================================================
-    //  Вспомогательные: фильтры и огибающие.
-    // ============================================================
-    namespace
-    {
-        // ------------------------------------------------------------
-        //  State Variable Filter (Chamberlin). Стабильнее biquad
-        //  на краях диапазона, даёт сразу LP/BP/HP выходы.
-        //
-        //  f  = 2*sin(pi * fc / fs) — нормированная частота
-        //  q  = 1/Q                — затухание
-        //
-        //  Коэффициенты пересчитываются при set().
-        // ------------------------------------------------------------

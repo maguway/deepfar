@@ -478,28 +478,18 @@ message(STATUS "deepfar: Torch_VERSION = ${Torch_VERSION}")
 
 # ============================================================
 #  nlohmann/json — single-header, лежит в D:\libs\nlohmann\json.hpp.
-#
-#  Как и LibTorch (D:\libs\libtorch_cpu), внешние header-only
-#  библиотеки храним в D:\libs\, а не в vendor/.
-#
-#  ВАЖНО: JSON_INCLUDE_DIR = LIBS_ROOT (D:/libs), а НЕ D:/libs/nlohmann.
-#  Тогда #include <nlohmann/json.hpp> в .cpp находит
-#  D:/libs/nlohmann/json.hpp — и .cpp менять не нужно.
 # ============================================================
-set(LIBS_ROOT "D:/libs" CACHE PATH "Root for external libs (LibTorch, nlohmann, ...)")
+set(LIBS_ROOT "D:/libs" CACHE PATH "Root for external libs")
 set(JSON_INCLUDE_DIR "${LIBS_ROOT}")
-set(JSON_HEADER      "${LIBS_ROOT}/nlohmann/json.hpp")
+set(JSON_HEADER "${LIBS_ROOT}/nlohmann/json.hpp")
 
 if (NOT EXISTS "${JSON_HEADER}")
-    message(FATAL_ERROR "deepfar: ${JSON_HEADER} not found. "
-            "Download json.hpp from "
-            "https://github.com/nlohmann/json/releases/download/v3.11.3/json.hpp "
-            "and put it into ${LIBS_ROOT}/nlohmann/")
+    message(FATAL_ERROR "deepfar: ${JSON_HEADER} not found.")
 endif ()
 
 file(SIZE "${JSON_HEADER}" JSON_SIZE)
 if (JSON_SIZE LESS 100000)
-    message(FATAL_ERROR "deepfar: ${JSON_HEADER} is ${JSON_SIZE} bytes — looks empty/corrupted. Re-download it.")
+    message(FATAL_ERROR "deepfar: ${JSON_HEADER} is ${JSON_SIZE} bytes — looks empty/corrupted.")
 endif ()
 
 message(STATUS "deepfar: nlohmann/json.hpp OK (${JSON_SIZE} bytes) at ${JSON_HEADER}")
@@ -508,11 +498,8 @@ message(STATUS "deepfar: nlohmann/json.hpp OK (${JSON_SIZE} bytes) at ${JSON_HEA
 #  model_core — статическая библиотека БЕЗ main().
 #
 #  ВАЖНО: сюда НЕЛЬЗЯ класть .cpp с main() (eval_main.cpp,
-#  train.cpp, analyze.cpp). Иначе main() попадёт в библиотеку
-#  и при линковке с любым exe получим duplicate symbol.
-#
-#  eval.cpp — только реализация (evaluateModel, loadLabels),
-#  без main(). Точка входа eval.exe — в eval_main.cpp.
+#  train.cpp, analyze.cpp, test_cuda.cpp). Иначе main() попадёт
+#  в библиотеку и при линковке с любым exe получим duplicate symbol.
 # ============================================================
 add_library(model_core STATIC
         src/wav_loader.cpp
@@ -533,17 +520,14 @@ target_link_libraries(model_core PUBLIC
         ${TORCH_LIBRARIES}
 )
 
-# nlohmann/json — header-only, путь пробрасываем как include.
 target_include_directories(model_core PUBLIC
         ${JSON_INCLUDE_DIR}
 )
 
-# LibTorch требует >= C++17.
 target_compile_features(model_core PUBLIC cxx_std_17)
 
 # ============================================================
-#  Исполняемые файлы.
-#  У каждого — РОВНО ОДИН .cpp с main().
+#  Исполняемые файлы. У каждого — РОВНО ОДИН .cpp с main().
 # ============================================================
 
 # --- train.exe ---
@@ -551,21 +535,22 @@ add_executable(train src/train.cpp)
 target_link_libraries(train PRIVATE model_core)
 
 # --- analyze.exe ---
-add_executable(analyze src/analyze.cpp
-        include/hungarian.h
-        src/hungarian.cpp)
+add_executable(analyze src/analyze.cpp)
 target_link_libraries(analyze PRIVATE model_core)
 
 # --- eval.exe ---
 add_executable(eval src/eval_main.cpp)
 target_link_libraries(eval PRIVATE model_core)
 
+# --- test_cuda.exe (диагностика CUDA, потом удалить) ---
+add_executable(test_cuda src/test_cuda.cpp)
+target_link_libraries(test_cuda PRIVATE model_core)
+
 # ============================================================
 #  Windows: копируем DLL LibTorch рядом с каждым .exe.
-#  Иначе exe не запустятся (torch_cpu.dll, c10.dll и т.д.).
 # ============================================================
 if (WIN32)
-    foreach (tgt train analyze eval)
+    foreach (tgt train analyze eval test_cuda)
         add_custom_command(TARGET ${tgt} POST_BUILD
                 COMMAND ${CMAKE_COMMAND} -E copy_directory
                 "${TORCH_INSTALL_PREFIX}/lib"
@@ -651,52 +636,44 @@ float computeSRP_PHAT(const torch::Tensor& audio);
 // files\deepfar\model\include\eval.h
 #pragma once
 
+#include "net.h"   // NUM_CLASSES, MAX_OBJECTS_PER_FILE
+
 #include <string>
 #include <vector>
 #include <torch/torch.h>
-#include <net.h>
 
 namespace deepfar {
     // ============================================================
-    //  eval.h (Multi).
+    //  eval.h (Multi, per-head).
     //
-    //  Метрики на датасете:
-    //    - class precision/recall/F1 по 6 классам (multi-label);
-    //    - MAE / median по азимутам СОПОСТАВЛЕННЫХ пар (Hungarian);
-    //    - detection: сколько объектов пропущено / лишних.
+    //  Метрики:
+    //    - multi-label классы: precision/recall/F1 по 6 классам.
+    //      Файл → «есть ли класс c» (по любому объекту). Pred:
+    //      голова i считается «уверенной за класс c», если
+    //      sigmoid(logit_i[c]) > 0.5, и Hungarian сопоставил её.
+    //    - MAE / median по азимутам сопоставленных пар (Hungarian).
+    //    - detection: true объектов, matched пар.
     //
-    //  Сопоставление — Hungarian по той же стоимости, что в
-    //  train.cpp: BCE(classes) + cosine(azimuth).
+    //  Ocean (фон) не класс: файл без объектов = все классы 0.
     //
-    //  Ocean (фон) не считается классом: файл без активных
-    //  объектов = все 6 классов = 0.
-    //
-    //  splits:
-    //    - "val"  — 20% (детерминированный хеш filepath, как в train);
-    //    - "all"  — все файлы.
+    //  splits: "val" (20% по хешу filepath, как в train), "all".
     // ============================================================
 
     struct EvalResult {
         std::string split;
         int total = 0;
 
-        // Multi-label классы (усреднение по файлам).
-        // Для каждого класса c:
-        //   tp = файлов, где c есть в true и pred;
-        //   fp = c есть в pred, нет в true;
-        //   fn = c есть в true, нет в pred.
+        // Multi-label классы (по файлам).
         int tp[NUM_CLASSES] = {};
         int fp[NUM_CLASSES] = {};
         int fn[NUM_CLASSES] = {};
 
-        // Азимут: только сопоставленные пары (Hungarian).
+        // Азимут: только сопоставленные пары.
         int azPairs = 0;
         double azMaeDeg = 0.0;
         double azMedianErrDeg = 0.0;
 
-        // Detection: сколько истинных объектов не сопоставлено
-        // (miss) и сколько предсказанных голов назначено «в пустоту»
-        // (false positive). Оцениваем по порогу sigmoid 0.5.
+        // Detection.
         int detTrue = 0;
         int detMatched = 0;
     };
@@ -762,7 +739,8 @@ namespace deepfar {
 #pragma once
 #include <torch/torch.h>
 
-namespace deepfar {
+namespace deepfar
+{
     // ============================================================
     //  ClassifierNet (Multi, per-head).
     //
@@ -791,20 +769,24 @@ namespace deepfar {
     constexpr int NUM_CLASSES = 6;
     constexpr int MAX_OBJECTS_PER_FILE = 10;
 
-    struct NetOutput {
+    struct NetOutput
+    {
         torch::Tensor classLogits; // [B, 10, 6]
         torch::Tensor azimuthSinCos; // [B, 10, 2]
     };
 
-    struct ClassifierNet : torch::nn::Module {
+    struct ClassifierNet : torch::nn::Module
+    {
         ClassifierNet();
 
         NetOutput forward(torch::Tensor x);
 
-    private:
-        torch::nn::Sequential features{nullptr};
-        torch::nn::Linear classHead{nullptr}; // [128 -> 10*6 = 60]
-        torch::nn::Linear azimuthHead{nullptr}; // [128 -> 10*2 = 20]
+    public:
+        torch::nn::Conv2d conv1{nullptr};
+        torch::nn::Conv2d conv2{nullptr};
+        torch::nn::Conv2d conv3{nullptr};
+        torch::nn::Linear classifier{nullptr};
+        torch::nn::Linear azimuthHead{nullptr};
     };
 } // namespace deepfar
 
@@ -837,10 +819,34 @@ namespace deepfar
 #include <windows.h>
 #include <vector>
 #include <iomanip>
+#include <algorithm>
+#include <cmath>
+
+// ============================================================
+//  analyze.exe (Multi).
+//
+//  Для одного WAV выводит:
+//    - топ голов по уверенности (max_c sigmoid > 0.3);
+//    - для каждой — argmax класс + азимут из (sin, cos);
+//    - SRP-PHAT как независимый Single-азимут (для сравнения,
+//      полезно на файлах с ОДНИМ объектом).
+//
+//  Использование:
+//    analyze.exe <path_to_wav>
+// ============================================================
+
+static const char *className(int id) {
+    static const char *names[deepfar::NUM_CLASSES] = {
+        "Sub_Heavy", "Sub_Fast", "Sub_Stealth",
+        "Sub_Rusty", "Sub_Medium", "Dolphin"
+    };
+    if (id < 0 || id >= deepfar::NUM_CLASSES) return "?";
+    return names[id];
+}
 
 int main(int argc, char **argv) {
     SetConsoleOutputCP(CP_UTF8);
-    std::cout << "=== deepfar analyze v2.0 (SRP-PHAT enabled) ===\n";
+    std::cout << "=== deepfar analyze (multi) ===\n";
 
     if (argc < 2) {
         std::cout << "Usage: analyze.exe <path_to_wav>\n";
@@ -848,45 +854,91 @@ int main(int argc, char **argv) {
     }
 
     try {
-        std::string path = argv[1];
+        const std::string path = argv[1];
         std::cout << "Analyzing: " << path << "\n";
 
-        // 1. Загрузка аудио и вычисление спектрограммы
+        // 1. Аудио + спектрограмма.
         torch::Tensor audio = deepfar::loadWav8Ch(path);
         torch::Tensor spec = deepfar::computeSpectrogram(audio);
 
-        // 2. Загрузка обученной модели
+        // 2. Модель.
         auto model = std::make_shared<deepfar::ClassifierNet>();
         try {
             torch::load(model, "deepfar_model.pt");
-        } catch (const std::exception &e) {
-            std::cerr << "Error: Could not load deepfar_model.pt. Train the model first!\n";
+        } catch (const std::exception &) {
+            std::cerr << "Error: cannot load deepfar_model.pt. Train first.\n";
             return 1;
         }
         model->eval();
 
-        // 3. Предсказание класса
+        // 3. Forward (без градиента).
         torch::NoGradGuard no_grad;
         auto input = spec.unsqueeze(0);
-        torch::Tensor output = model->forward(input);
-        auto probs = torch::softmax(output, 1).squeeze();
+        auto out = model->forward(input);
 
-        auto max_result = probs.max(0);
-        int best_class = std::get<1>(max_result).item<int>();
-        float confidence = std::get<0>(max_result).item<float>();
+        // [10, 6] и [10, 2].
+        auto clsProb = torch::sigmoid(out.classLogits.squeeze(0)).cpu();
+        auto az = out.azimuthSinCos.squeeze(0).cpu();
 
-        std::vector<std::string> class_names = {
-            "Sub_Heavy", "Sub_Fast", "Sub_Stealth", "Sub_Rusty", "Sub_Medium", "Dolphin", "OceanNoise"
+        // 4. Собираем головы с уверенностью > 0.3.
+        struct Det {
+            int head;
+            int cls;
+            float conf;
+            float azDeg;
         };
+        std::vector<Det> dets;
 
-        // 4. Предсказание азимута (SRP-PHAT)
-        float azimuth = deepfar::computeSRP_PHAT(audio);
+        for (int h = 0; h < deepfar::MAX_OBJECTS_PER_FILE; ++h) {
+            int bestC = 0;
+            float bestP = -1.0f;
+            for (int c = 0; c < deepfar::NUM_CLASSES; ++c) {
+                const float p = clsProb[h][c].item<float>();
+                if (p > bestP) {
+                    bestP = p;
+                    bestC = c;
+                }
+            }
+            if (bestP <= 0.3f) continue;
 
-        // 5. Вывод результата
-        std::cout << "\n--- ANALYSIS RESULT ---\n";
-        std::cout << "Class:      " << class_names[best_class]
-                << " (" << std::fixed << std::setprecision(1) << (confidence * 100.0f) << "% confidence)\n";
-        std::cout << "Azimuth:    " << std::fixed << std::setprecision(1) << azimuth << " degrees\n";
+            const float s = az[h][0].item<float>();
+            const float co = az[h][1].item<float>();
+            float azDeg = std::atan2(s, co) * 180.0f / 3.14159265358979323846f;
+            if (azDeg < 0.0f) azDeg += 360.0f;
+
+            dets.push_back({h, bestC, bestP, azDeg});
+        }
+
+        std::sort(dets.begin(), dets.end(),
+                  [](const Det &a, const Det &b) { return a.conf > b.conf; });
+
+        // 5. Вывод.
+        std::cout << "\n--- DETECTIONS (" << dets.size() << ") ---\n";
+        if (dets.empty()) {
+            std::cout << "  (no confident objects; ocean only)\n";
+        } else {
+            std::cout << "  head  class         conf    azimuth\n";
+            std::cout << "  ----  ------------  ------  --------\n";
+            for (const auto &d: dets) {
+                std::cout << "  " << std::setw(4) << d.head
+                        << "  " << std::setw(12) << std::left
+                        << className(d.cls) << std::right
+                        << "  " << std::fixed << std::setprecision(3)
+                        << d.conf
+                        << "  " << std::setw(7) << std::setprecision(1)
+                        << d.azDeg << "\u00b0\n";
+            }
+        }
+
+        // 6. SRP-PHAT (Single-азимут, для сравнения).
+        try {
+            const float srpAz = deepfar::computeSRP_PHAT(audio);
+            std::cout << "\nSRP-PHAT azimuth: " << std::fixed
+                    << std::setprecision(1) << srpAz << "\u00b0"
+                    << "  (reliable for a single dominant object)\n";
+        } catch (const std::exception &e) {
+            std::cerr << "SRP-PHAT failed: " << e.what() << "\n";
+        }
     } catch (const std::exception &e) {
         std::cerr << "Error: " << e.what() << "\n";
         return 1;
@@ -1220,7 +1272,7 @@ namespace fs = std::filesystem;
 using namespace deepfar;
 
 // ------------------------------------------------------------
-//  classId -> имя. 6 классов (без OceanNoise).
+//  Классы.
 // ------------------------------------------------------------
 static const char *className(int id) {
     static const char *names[NUM_CLASSES] = {
@@ -1276,7 +1328,7 @@ static std::vector<EvalEntry> loadEvalEntries(const std::string &labelsPath) {
 }
 
 // ------------------------------------------------------------
-//  Циклическая ошибка азимута.
+//  Утилиты.
 // ------------------------------------------------------------
 static double cyclicAzError(double a, double b) {
     double d = std::fabs(a - b);
@@ -1297,11 +1349,12 @@ static void azToSinCos(float azDeg, float &s, float &c) {
 }
 
 // ------------------------------------------------------------
-//  Запись CSV.
+//  CSV.
 // ------------------------------------------------------------
-static void writeEvalCsv(const std::string &path,
-                         const std::vector<EvalEntry> &entries,
-                         const std::vector<std::vector<std::pair<int, float> > > &preds) {
+static void writeEvalCsv(
+    const std::string &path,
+    const std::vector<EvalEntry> &entries,
+    const std::vector<std::vector<std::pair<int, float> > > &preds) {
     std::ofstream f(path);
     if (!f) {
         std::cerr << "cannot write " << path << "\n";
@@ -1357,24 +1410,3 @@ static void writeSummaryTxt(const std::string &path, const EvalResult &r) {
     f << "Detection: true=" << r.detTrue
             << ", matched=" << r.detMatched
             << " (" << (r.detTrue > 0
-                            ? 100.0 * r.detMatched / r.detTrue
-                            : 0.0) << "% recall)\n\n";
-
-    f << "--- Per-class (multi-label) ---\n";
-    f << "class,precision,recall,f1,support\n";
-    for (int c = 0; c < NUM_CLASSES; ++c) {
-        const int tp = r.tp[c], fp = r.fp[c], fn = r.fn[c];
-        const double p = (tp + fp > 0) ? 100.0 * tp / (tp + fp) : 0.0;
-        const double rc = (tp + fn > 0) ? 100.0 * tp / (tp + fn) : 0.0;
-        const double f1 = (p + rc > 0) ? 2.0 * p * rc / (p + rc) : 0.0;
-        f << className(c) << ',' << std::fixed << std::setprecision(2)
-                << p << ',' << rc << ',' << f1 << ',' << (tp + fn) << '\n';
-    }
-}
-
-// ------------------------------------------------------------
-//  Основная функция.
-// ------------------------------------------------------------
-EvalResult deepfar::evaluateModel(const std::string &datasetDir,
-                                  const std::string &labelsPath,
-                                  const std::string &modelPath,

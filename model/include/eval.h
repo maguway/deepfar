@@ -1,51 +1,43 @@
 #pragma once
 
+#include "net.h"   // NUM_CLASSES, MAX_OBJECTS_PER_FILE
+
 #include <string>
 #include <vector>
 #include <torch/torch.h>
-#include <net.h>
 
 namespace deepfar {
     // ============================================================
-    //  eval.h (Multi).
+    //  eval.h (Multi, per-head).
     //
-    //  Метрики на датасете:
-    //    - class precision/recall/F1 по 6 классам (multi-label);
-    //    - MAE / median по азимутам СОПОСТАВЛЕННЫХ пар (Hungarian);
-    //    - detection: сколько объектов пропущено / лишних.
+    //  Метрики:
+    //    - multi-label классы: precision/recall/F1 по 6 классам.
+    //      Файл → «есть ли класс c» (по любому объекту). Pred:
+    //      голова i считается «уверенной за класс c», если
+    //      sigmoid(logit_i[c]) > 0.5, и Hungarian сопоставил её.
+    //    - MAE / median по азимутам сопоставленных пар (Hungarian).
+    //    - detection: true объектов, matched пар.
     //
-    //  Сопоставление — Hungarian по той же стоимости, что в
-    //  train.cpp: BCE(classes) + cosine(azimuth).
+    //  Ocean (фон) не класс: файл без объектов = все классы 0.
     //
-    //  Ocean (фон) не считается классом: файл без активных
-    //  объектов = все 6 классов = 0.
-    //
-    //  splits:
-    //    - "val"  — 20% (детерминированный хеш filepath, как в train);
-    //    - "all"  — все файлы.
+    //  splits: "val" (20% по хешу filepath, как в train), "all".
     // ============================================================
 
     struct EvalResult {
         std::string split;
         int total = 0;
 
-        // Multi-label классы (усреднение по файлам).
-        // Для каждого класса c:
-        //   tp = файлов, где c есть в true и pred;
-        //   fp = c есть в pred, нет в true;
-        //   fn = c есть в true, нет в pred.
+        // Multi-label классы (по файлам).
         int tp[NUM_CLASSES] = {};
         int fp[NUM_CLASSES] = {};
         int fn[NUM_CLASSES] = {};
 
-        // Азимут: только сопоставленные пары (Hungarian).
+        // Азимут: только сопоставленные пары.
         int azPairs = 0;
         double azMaeDeg = 0.0;
         double azMedianErrDeg = 0.0;
 
-        // Detection: сколько истинных объектов не сопоставлено
-        // (miss) и сколько предсказанных голов назначено «в пустоту»
-        // (false positive). Оцениваем по порогу sigmoid 0.5.
+        // Detection.
         int detTrue = 0;
         int detMatched = 0;
     };

@@ -1,3 +1,124 @@
+        for (int ch = 0; ch < NUM_CHANNELS; ++ch)
+            out[ch].assign(numSamples, 0.0f);
+
+        // 2. Каждый источник — отдельно через Propagation со СВОИМ азимутом.
+        //    Шум приёмника здесь ОТКЛЮЧЁН (receiverSnrDb > 100): он будет
+        //    добавлен один раз на всю сцену, после сложения.
+        std::vector<float> mono(numSamples, 0.0f);
+        std::array<std::vector<float>, NUM_CHANNELS> tmp8;
+
+        for (auto& src : sources_)
+        {
+            std::fill(mono.begin(), mono.end(), 0.0f);
+            src->reset();
+            src->generate(mono.data(), numSamples, fs, 0);
+
+            Propagation::Params pp;
+            pp.azimuthDeg = src->azimuthDeg(); // <--- азимут ИСТОЧНИКА
+            pp.soundSpeed = params_.soundSpeed;
+            pp.receiverSnrDb = 1000.0f; // шум отключён здесь
+            pp.noiseSeed = params_.noiseSeed;
+
+            Propagation prop(pp);
+            prop.propagate(mono, numSamples, fs, uca, tmp8);
+
+            for (int ch = 0; ch < NUM_CHANNELS; ++ch)
+                for (int n = 0; n < numSamples; ++n)
+                    out[ch][n] += tmp8[ch][n];
+        }
+
+        // 3. Шум приёмника — ОДИН раз на всю сцену.
+        //    Амплитуда — от RMS текущего микса (как раньше в Propagation).
+        if (params_.receiverSnrDb <= 100.0f)
+        {
+            float rmsSignal = 0.0f;
+            for (int ch = 0; ch < NUM_CHANNELS; ++ch)
+                for (int n = 0; n < numSamples; ++n)
+                    rmsSignal += out[ch][n] * out[ch][n];
+            rmsSignal = std::sqrt(rmsSignal /
+                static_cast<float>(NUM_CHANNELS * numSamples));
+
+            const float noiseRms = rmsSignal *
+                std::pow(10.0f, -params_.receiverSnrDb / 20.0f);
+
+            std::mt19937 rngNoise(params_.noiseSeed);
+            std::normal_distribution<float> gauss(0.0f, 1.0f);
+
+            for (int ch = 0; ch < NUM_CHANNELS; ++ch)
+                for (int n = 0; n < numSamples; ++n)
+                    out[ch][n] += gauss(rngNoise) * noiseRms;
+        }
+
+        // 4. Шум океана.
+        if (params_.oceanEnabled && params_.oceanParams.level > 0.0f)
+        {
+            OceanNoise ocean(params_.oceanParams);
+            ocean.addTo(out, numSamples, fs, uca, params_.soundSpeed);
+        }
+
+        // 5. Нормализация по пику: гарантируем, что пик не превышает 0.95.
+        {
+            float maxAbs = 0.0f;
+            for (int ch = 0; ch < NUM_CHANNELS; ++ch)
+                for (int n = 0; n < numSamples; ++n)
+                {
+                    const float a = std::fabs(out[ch][n]);
+                    if (a > maxAbs) maxAbs = a;
+                }
+
+            if (maxAbs > 0.95f)
+            {
+                const float gain = 0.95f / maxAbs;
+                for (int ch = 0; ch < NUM_CHANNELS; ++ch)
+                    for (int n = 0; n < numSamples; ++n)
+                        out[ch][n] *= gain;
+            }
+        }
+    }
+} // namespace hydro
+
+
+
+
+
+// files\deepfar\simulator\core\scene.h
+#pragma once
+#include "types.h"
+#include "uca_geometry.h"
+#include "source_model.h"
+#include "ocean_noise.h"
+#include "propagation.h"
+#include <array>
+#include <memory>
+#include <vector>
+
+namespace hydro
+{
+    struct SceneParams
+    {
+        float distanceM = 100.0f;
+        float soundSpeed = SOUND_SPEED_WATER;
+        float receiverSnrDb = 30.0f;
+        uint32_t noiseSeed = 42;
+
+        // --- Шум океана (отдельная компонента) ---
+        bool oceanEnabled = false;
+        OceanNoiseParams oceanParams;
+    };
+
+    class Scene
+    {
+    public:
+        Scene() = default;
+
+        // Добавить пространственный источник (винт, двигатель, ...).
+        void addSource(std::unique_ptr<SourceModel> src);
+
+        // Очистить все источники.
+        void clearSources();
+
+        // Включить/выключить шум океана.
+        void setOceanEnabled(bool enabled) { params_.oceanEnabled = enabled; }
         void setOceanParams(const OceanNoiseParams& p) { params_.oceanParams = p; }
 
         // Общие параметры.
@@ -1124,100 +1245,3 @@ namespace hydro {
         {"Sub_Stealth", 9, 250.0f, 0.10f, 350.0f, 1, 0.05f, 45.0f},
 
         // 4. Старая (изношенная) ПЛ: много резонансов, дребезжание.
-        {"Sub_Rusty", 6, 200.0f, 0.35f, 250.0f, 3, 0.40f, 20.0f},
-
-        // 5. Средняя ПЛ: золотая середина.
-        {"Sub_Medium", 7, 350.0f, 0.25f, 450.0f, 2, 0.20f, 30.0f}
-    };
-
-    template<typename Channels>
-    static bool writeWavFloat32(const std::string &path,
-                                const Channels &channels,
-                                int sampleRate) {
-        if (channels.empty()) return false;
-        const uint16_t numChannels = static_cast<uint16_t>(channels.size());
-        const size_t numSamples = channels[0].size();
-        for (const auto &ch: channels) {
-            if (ch.size() != numSamples) return false;
-        }
-
-        std::ofstream f(path, std::ios::binary);
-        if (!f) return false;
-
-        const uint32_t dataBytes = static_cast<uint32_t>(numSamples * numChannels * 4);
-        const uint32_t fmtChunkSize = 16;
-        const uint16_t audioFormat = 3;
-        const uint16_t bitsPerSample = 32;
-        const uint32_t byteRate = sampleRate * numChannels * (bitsPerSample / 8);
-        const uint16_t blockAlign = numChannels * (bitsPerSample / 8);
-        const uint32_t riffSize = 4 + (8 + fmtChunkSize) + (8 + dataBytes);
-
-        auto writeU32 = [&](uint32_t v) { f.write(reinterpret_cast<const char *>(&v), 4); };
-        auto writeU16 = [&](uint16_t v) { f.write(reinterpret_cast<const char *>(&v), 2); };
-
-        f.write("RIFF", 4);
-        writeU32(riffSize);
-        f.write("WAVE", 4);
-        f.write("fmt ", 4);
-        writeU32(fmtChunkSize);
-        writeU16(audioFormat);
-        writeU16(numChannels);
-        writeU32(sampleRate);
-        writeU32(byteRate);
-        writeU16(blockAlign);
-        writeU16(bitsPerSample);
-        f.write("data", 4);
-        writeU32(dataBytes);
-
-        std::vector<float> frame(numChannels);
-        for (size_t s = 0; s < numSamples; ++s) {
-            for (uint16_t c = 0; c < numChannels; ++c) {
-                frame[c] = channels[c][s];
-            }
-            f.write(reinterpret_cast<const char *>(frame.data()), numChannels * 4);
-        }
-        return true;
-    }
-
-    // ------------------------------------------------------------
-
-    DatasetGenerator::DatasetGenerator(const UcaGeometry &uca,
-                                       const DatasetParams &params,
-                                       const DatasetSelection &selection)
-        : uca_(uca), p_(params), sel_(selection) {
-    }
-
-    std::string DatasetGenerator::makeFileName(int index, const std::string &ext) {
-        std::ostringstream oss;
-        oss << std::setw(4) << std::setfill('0') << index << ext;
-        return oss.str();
-    }
-
-    // ------------------------------------------------------------
-    //  Создать источник по имени класса.
-    //  Подлодки — из g_vesselProfiles (5 профилей), с джиттером RPM/кавитации.
-    //  Dolphin — DolphinWhistleSource с разумными параметрами.
-    //  OceanNoise — nullptr (океан добавляется отдельно, всегда).
-    // ------------------------------------------------------------
-    std::unique_ptr<SourceModel>
-    DatasetGenerator::makeSource(const std::string &className,
-                                 std::mt19937 &rng) const {
-        std::uniform_real_distribution<float> propRpmJitter(0.95f, 1.05f);
-        std::uniform_real_distribution<float> engRpmJitter(0.95f, 1.05f);
-        std::uniform_real_distribution<float> cavJitter(0.9f, 1.1f);
-
-        if (className == "Dolphin") {
-            // Диапазоны из ds:: — как в legacy generate().
-            std::uniform_real_distribution<float> fMinDist(
-                ds::DOLPHIN_WHISTLE_FREQ_MIN_MIN, ds::DOLPHIN_WHISTLE_FREQ_MIN_MAX);
-            std::uniform_real_distribution<float> fMaxDist(
-                ds::DOLPHIN_WHISTLE_FREQ_MAX_MIN, ds::DOLPHIN_WHISTLE_FREQ_MAX_MAX);
-
-            DolphinWhistleTestParams dp;
-            dp.fStartMin = fMinDist(rng);
-            dp.fStartMax = dp.fStartMin + 1000.0f;
-            dp.fEndMin = fMaxDist(rng) * 0.4f;
-            dp.fEndMax = dp.fEndMin + 500.0f;
-            dp.phraseCount = 3 + static_cast<int>(rng() % 3);
-            dp.fMaxLimit = 6000.0f;
-            dp.harm1Db = -20.0f;
