@@ -1,0 +1,395 @@
+            std::cout << "\n";
+
+            entries.emplace_back(wavPath.string(), std::move(objects));
+            ++created;
+        }
+
+        writeLabelsFile(entries);
+        writeSchemaFile();
+
+        std::cout << "\nTotal created: " << created << " WAV files.\n";
+        std::cout << "Output: " << p_.outputDir << "\n";
+        return created;
+    }
+
+    void DatasetGenerator::writeSchemaFile() const {
+        const fs::path path = fs::path(p_.outputDir) / "_schema.json";
+        std::ofstream f(path);
+        if (!f) return;
+
+        f << "{\n";
+        f <<
+                "  \"_description\": \"hydroacoustic dataset (Multi). Each sample = 8-ch float32 WAV + entry in labels.json.\",\n";
+        f << "  \"_format_version\": \"3.0-multi\",\n\n";
+        f << "  \"class\": \"ML class name: Sub_Heavy | Sub_Fast | Sub_Stealth | Sub_Rusty | Sub_Medium | Dolphin\",\n";
+        f << "  \"sources\": \"array of active sources, 0.."
+                << MAX_OBJECTS_PER_FILE
+                << " items; each = { class, azimuth_deg }. Ocean is ALWAYS present as background, not in sources.\",\n";
+        f << "  \"azimuth_deg\": \"source azimuth, degrees 0..359.9 (per source)\",\n";
+        f << "  \"sample_rate\": \"WAV sample rate, Hz\",\n";
+        f << "  \"duration_sec\": \"sample duration, seconds\",\n";
+        f << "  \"num_channels\": \"WAV channel count (= 8)\",\n";
+        f << "  \"receiver_snr_db\": \"receiver noise SNR, dB\",\n\n";
+        f << "  \"params_Dolphin\": {\n";
+        f << "    \"f_start_min\": \"whistle start freq lower bound, Hz\",\n";
+        f << "    \"f_start_max\": \"whistle start freq upper bound, Hz\",\n";
+        f << "    \"f_end_min\": \"whistle end freq lower bound, Hz\",\n";
+        f << "    \"f_end_max\": \"whistle end freq upper bound, Hz\",\n";
+        f << "    \"phrase_count\": \"whistle phrases per sample\",\n";
+        f << "    \"seed\": \"rng seed\"\n";
+        f << "  }\n";
+        f << "}\n";
+    }
+
+    // ------------------------------------------------------------
+    //  labels.json (формат 3.0-multi).
+    //
+    //  files[] — по одной записи на WAV. У каждой:
+    //    file          — относительный путь от dataset/
+    //    class         — основной класс (для совместимости, = первому
+    //                    объекту или "OceanNoise" если objects пуст)
+    //    receiver_snr_db
+    //    sources[]     — 0..MAX_OBJECTS_PER_FILE объектов, каждый
+    //                    { class, azimuth_deg }
+    //
+    //  Ocean всегда есть (фон), но в sources[] НЕ входит.
+    // ------------------------------------------------------------
+    void DatasetGenerator::writeLabelsFile(
+        const std::vector<std::pair<std::string,
+            std::vector<GeneratedObject> > > &entries) const {
+        const fs::path path = fs::path(p_.outputDir) / "labels.json";
+        std::ofstream f(path);
+        if (!f) {
+            std::cerr << "writeLabelsFile: cannot open " << path << "\n";
+            return;
+        }
+
+        // Нормализуем путь: от dataset/ (без префикса), прямые слэши.
+        auto relPath = [&](const std::string &full) -> std::string {
+            std::string s = full;
+            std::replace(s.begin(), s.end(), '\\', '/');
+            const std::string prefix = p_.outputDir + "/";
+            if (s.rfind(prefix, 0) == 0)
+                s = s.substr(prefix.size());
+            return s;
+        };
+
+        f << "{\n";
+        f << "  \"format\": \"3.0-multi\",\n";
+        f << "  \"files\": [\n";
+
+        bool first = true;
+        for (const auto &[fullPath, objects]: entries) {
+            if (!first) f << ",\n";
+            first = false;
+
+            const std::string rel = relPath(fullPath);
+
+            // «Основной» класс — для совместимости со старым Dataset.
+            std::string primary = "OceanNoise";
+            for (const auto &o: objects) {
+                if (o.className != "Dolphin") {
+                    primary = o.className;
+                    break;
+                }
+            }
+            if (objects.size() > 0 && primary == "OceanNoise")
+                primary = "Dolphin";
+
+            f << "    {\n";
+            f << "      \"file\": \"" << rel << "\",\n";
+            f << "      \"class\": \"" << primary << "\",\n";
+            f << "      \"receiver_snr_db\": " << std::setprecision(2)
+                    << p_.receiverSnrDb << ",\n";
+            f << "      \"sources\": [";
+            if (!objects.empty()) {
+                f << "\n";
+                for (size_t k = 0; k < objects.size(); ++k) {
+                    f << "        { \"class\": \"" << objects[k].className
+                            << "\", \"azimuth_deg\": " << std::setprecision(2)
+                            << objects[k].azimuthDeg << " }";
+                    if (k + 1 < objects.size()) f << ",";
+                    f << "\n";
+                }
+                f << "      ";
+            }
+            f << "]\n";
+            f << "    }";
+        }
+
+        f << "\n  ]\n";
+        f << "}\n";
+    }
+
+    // ============================================================
+    //  Легаси: одиночная генерация 5 профилей подлодок
+    //  (scene_<profile>.wav в CWD). Не используется в Multi-пайплайне.
+    // ============================================================
+    int DatasetGenerator::generateSingleProfiles(const SceneParams &base,
+                                                 int durationSec,
+                                                 float azimuthDeg,
+                                                 float dolphinAz,
+                                                 bool includeDolphin,
+                                                 bool mixOcean) {
+        if (durationSec <= 0) durationSec = 10;
+
+        const int totalSamples =
+                static_cast<int>(p_.sampleRate) * durationSec;
+
+        std::mt19937 rng(p_.masterSeed);
+
+        std::uniform_real_distribution<float> propRpmJitter(0.95f, 1.05f);
+        std::uniform_real_distribution<float> engRpmJitter(0.95f, 1.05f);
+        std::uniform_real_distribution<float> cavJitter(0.9f, 1.1f);
+        std::uniform_real_distribution<float> oceanLevelDist(
+            ds::OCEAN_LEVEL_MIN, ds::OCEAN_LEVEL_MAX);
+
+        int created = 0;
+
+        for (const auto &profile: g_vesselProfiles) {
+            SceneParams sp = base;
+            sp.soundSpeed = SOUND_SPEED_WATER;
+            sp.noiseSeed = static_cast<uint32_t>(rng());
+
+            fillOceanDefaults(sp.oceanParams);
+            sp.oceanEnabled = mixOcean;
+            if (mixOcean)
+                sp.oceanParams.level = oceanLevelDist(rng);
+            sp.oceanParams.seed = static_cast<uint32_t>(rng());
+
+            PropellerParams pp;
+            pp.numBlades = profile.numBlades;
+            pp.rpm = profile.rpmProp * propRpmJitter(rng);
+            pp.cavitation = profile.cavitation * cavJitter(rng);
+            pp.depthM = PROP_DEPTH_M;
+            pp.numHarmonics = PROP_NUM_HARMONICS;
+            pp.modulationDepth = PROP_MODULATION_DEPTH;
+            pp.modulationHz = PROP_MODULATION_HZ;
+            pp.snrDb = profile.snrDb;
+            pp.seed = static_cast<uint32_t>(rng());
+
+            EngineParams ep;
+            ep.rpm = profile.rpmEngine * engRpmJitter(rng);
+            ep.numHarmonics = ENG_NUM_HARMONICS;
+            ep.numResonances = profile.numResonances;
+            ep.mechNoiseLevel = profile.mechNoiseLevel;
+            ep.snrDb = profile.snrDb;
+            ep.seed = static_cast<uint32_t>(rng());
+
+            Scene scene;
+            scene.setParams(sp);
+            {
+                auto src = std::make_unique<SubmarineProfileSource>(pp, ep);
+                src->setAzimuthDeg(azimuthDeg);
+                scene.addSource(std::move(src));
+            }
+            if (includeDolphin) {
+                DolphinWhistleTestParams ddp;
+                ddp.fStartMin = 2000.0f;
+                ddp.fStartMax = 3000.0f;
+                ddp.fEndMin = 800.0f;
+                ddp.fEndMax = 1200.0f;
+                ddp.phraseCount = 4;
+                ddp.fMaxLimit = 6000.0f;
+                ddp.harm1Db = -20.0f;
+                ddp.harm2Db = -30.0f;
+                ddp.harm3Db = -40.0f;
+                ddp.crackleLevel = 4.0f;
+                ddp.seed = static_cast<uint32_t>(rng());
+                auto dsrc = std::make_unique<DolphinWhistleSource>(ddp);
+                dsrc->setAzimuthDeg(dolphinAz);
+                scene.addSource(std::move(dsrc));
+            }
+
+            std::array<std::vector<float>, NUM_CHANNELS> ch8;
+            scene.generate(ch8, totalSamples, p_.sampleRate, uca_);
+
+            const std::string wavName = "scene_" + profile.name + ".wav";
+            if (!writeWavFloat32(wavName, ch8,
+                                 static_cast<int>(p_.sampleRate))) {
+                std::cerr << "  [FAIL] " << wavName << "\n";
+                continue;
+            }
+
+            std::cout << "  " << wavName
+                    << "  (" << durationSec << " s, az="
+                    << std::fixed << std::setprecision(1)
+                    << azimuthDeg << "\u00b0)\n";
+            ++created;
+        }
+        return created;
+    }
+} // namespace hydro
+
+
+
+
+
+// files\deepfar\simulator\dataset\generator.h
+#pragma once
+#include "uca_geometry.h"
+#include "scene.h"
+#include "source_model.h"
+
+#include <string>
+#include <cstdint>
+#include <functional>
+#include <random>
+#include <memory>
+
+namespace hydro {
+    // ============================================================
+    //  Профиль подводного аппарата (сигнатура).
+    // ============================================================
+    struct VesselProfile {
+        std::string name;
+
+        // --- Винт ---
+        int numBlades;
+        float rpmProp;
+        float cavitation;
+
+        // --- Двигатель ---
+        float rpmEngine;
+        int numResonances;
+        float mechNoiseLevel;
+
+        // --- Общие ---
+        float snrDb;
+    };
+
+    // ============================================================
+    //  Генератор синтетического датасета (Multi).
+    //
+    //  Один файл = 8-канальный WAV + запись в dataset/labels.json.
+    //  В файле — ПРОИЗВОЛЬНОЕ число объектов (0..MAX_OBJECTS_PER_FILE),
+    //  каждый объект = (класс, азимут). Океан — ВСЕГДА (фон), не объект.
+    //
+    //  Структура датасета:
+    //    dataset/<ClassName>/<NNNN>.wav   — 8ch float32
+    //    dataset/labels.json              — метаданные всех файлов
+    //    dataset/_schema.json             — описание формата
+    //
+    //  Раскладка по папкам:
+    //    Подлодки лежат в папке СВОЕГО профиля (Sub_Heavy/...), даже если
+    //    в файле их несколько и они разных профилей — файл попадает в
+    //    папку ПЕРВОГО по порядку профиля (см. generator.cpp). Это
+    //    сохраняет совместимость сканера Dataset (он сканирует папки).
+    //    Дельфин без подлодок — Dolphin/. Пусто (только океан) — OceanNoise/.
+    //
+    //  Директории относительные — считаются от рабочей директории запуска.
+    // ============================================================
+
+    // Максимум объектов в одном файле (подлодки + дельфины вместе).
+    // Должен совпадать с числом голов азимута в сети (net.h).
+    constexpr int MAX_OBJECTS_PER_FILE = 10;
+
+    struct DatasetParams {
+        int filesPerClass = 10; // файлов на класс (см. generate() — общий счётчик)
+        int durationSec = 2; // длительность сэмпла
+        float sampleRate = 10000.0f; // fs
+        std::string outputDir = "dataset"; // куда писать
+        uint32_t masterSeed = 20260924; // seed рандомизации
+
+        // --- Общие параметры сцены ---
+        float receiverSnrDb = 30.0f; // SNR приёмника
+
+        // --- Сколько файлов сгенерировать ВСЕГО ---
+        // В Multi нет «файлов на класс»: файл содержит 0..N объектов
+        // разных классов. Поэтому задаём общее число файлов.
+        // Если filesPerClass > 0, оно используется как «на класс»
+        // ТОЛЬКО в legacy-режиме (Single), для совместимости.
+        int totalFiles = 1000;
+
+        // --- Легаси-поля Single (не используются в Multi) ---
+        // Оставлены, чтобы не ломать старые вызовы/меню.
+        bool uniformAzimuth = true;
+        float azimuthDeg = 45.0f;
+        float dolphinAz = 200.0f;
+        bool mixWithOcean = true;
+    };
+
+    // Что генерировать. В Multi — «какие классы РАЗРЕШЕНЫ в файлах».
+    // Файл может содержать 0..MAX_OBJECTS_PER_FILE объектов из разрешённых
+    // классов. Океан — всегда (не переключается).
+    struct DatasetSelection {
+        bool profiles = true; // разрешить 5 профилей подлодок
+        bool dolphin = true; // разрешить Dolphin
+        bool ocean = true; // всегда true (фон); оставлено для совместимости
+
+        // Легаси-флаг Single, в Multi игнорируется.
+        bool dolphinInProfiles = false;
+    };
+
+    // Один объект в файле.
+    struct GeneratedObject {
+        std::string className; // "Sub_Heavy", ..., "Dolphin"
+        float azimuthDeg = 0.0f; // 0..360
+    };
+
+    class DatasetGenerator {
+    public:
+        DatasetGenerator(const UcaGeometry &uca,
+                         const DatasetParams &params,
+                         const DatasetSelection &selection);
+
+        // Сгенерировать датасет (Multi): totalFiles файлов со случайным
+        // числом объектов 0..MAX_OBJECTS_PER_FILE. Пишет labels.json и
+        // _schema.json в outputDir. Возвращает число созданных WAV.
+        int generate();
+
+        // ============================================================
+        //  Легаси: одиночная генерация 5 профилей подлодок в ТЕКУЩУЮ
+        //  директорию (scene_<profile>.wav). Оставлено для отладки/меню,
+        //  в Multi-пайплайне не используется.
+        // ============================================================
+        int generateSingleProfiles(const SceneParams &base,
+                                   int durationSec,
+                                   float azimuthDeg,
+                                   float dolphinAz,
+                                   bool includeDolphin,
+                                   bool mixOcean);
+
+    private:
+        const UcaGeometry &uca_;
+        DatasetParams p_;
+        DatasetSelection sel_;
+
+        // Сгенерировать ОДИН файл: случайное число объектов, случайные
+        // азимуты, океан всегда. Заполняет objects и пишет WAV.
+        // Возвращает true при успехе.
+        bool generateOneFile(const std::string &wavPath,
+                             int numSamples,
+                             std::vector<GeneratedObject> &objects,
+                             std::mt19937 &rng) const;
+
+        // Выбрать случайный набор объектов (класс + азимут) по sel_.
+        // Возвращает 0..MAX_OBJECTS_PER_FILE объектов.
+        std::vector<GeneratedObject> sampleObjects(std::mt19937 &rng) const;
+
+        // Создать источник по имени класса. Для "Dolphin" — дельфин.
+        // Для "OceanNoise" — nullptr (океан всегда отдельно).
+        std::unique_ptr<SourceModel> makeSource(const std::string &className,
+                                                std::mt19937 &rng) const;
+
+        // Определить папку для файла по его objects:
+        //   - есть подлодки → папка первого профиля подлодки;
+        //   - только дельфины → "Dolphin";
+        //   - пусто → "OceanNoise".
+        static std::string folderForObjects(
+            const std::vector<GeneratedObject> &objects);
+
+        void writeLabelsFile(
+            const std::vector<std::pair<std::string,
+                std::vector<GeneratedObject> > > &entries) const;
+
+        void writeSchemaFile() const;
+
+        static std::string makeFileName(int index, const std::string &ext);
+    };
+} // namespace hydro
+
+
+
+
+

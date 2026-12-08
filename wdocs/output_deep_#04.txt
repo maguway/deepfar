@@ -1,3 +1,942 @@
+        if (r < 0) return;
+        sel.dolphin = (r == 1);
+
+        if (sel.profiles || sel.dolphin) break;
+        std::cout << "!!! Хотя бы один класс должен быть выбран. Повторите.\n\n";
+    }
+
+    DatasetParams dp;
+    dp.filesPerClass = 10;
+
+    // --- SNR приёмника ---
+    std::cout << "SNR приёмника (dB) [Enter = " << SCENE_RECEIVER_SNR_DB << "]: ";
+    {
+        std::string line;
+        std::getline(std::cin, line);
+        if (!line.empty()) {
+            try { dp.receiverSnrDb = std::stof(line); } catch (...) { dp.receiverSnrDb = SCENE_RECEIVER_SNR_DB; }
+        } else {
+            dp.receiverSnrDb = SCENE_RECEIVER_SNR_DB;
+        }
+    }
+
+    // --- Файлов на класс ---
+    int n = 0;
+    std::cout << "Сколько файлов на класс? [Enter = 10]: ";
+    {
+        std::string line;
+        std::getline(std::cin, line);
+        if (!line.empty()) {
+            try { n = std::stoi(line); } catch (...) { n = 0; }
+        }
+    }
+    if (n <= 0) n = 10;
+    dp.filesPerClass = n;
+
+    dp.durationSec = SCENE_DURATION_SEC;
+    dp.sampleRate = fs;
+    dp.outputDir = "dataset";
+
+    // Легаси-поля не используются (в Multi всегда рандом + океан).
+    // Оставлены для совместимости структуры.
+
+    DatasetGenerator gen(uca, dp, sel);
+    gen.generate();
+}
+
+// ------------------------------------------------------------
+//  main
+// ------------------------------------------------------------
+int main() {
+#ifdef _WIN32
+    SetConsoleOutputCP(CP_UTF8);
+    SetConsoleCP(CP_UTF8);
+#endif
+
+    std::cout << "=== hydroacoustic ===\n";
+
+    UcaGeometry uca(NUM_CHANNELS, UCA_RADIUS_M);
+    const float fs = static_cast<float>(SAMPLE_RATE);
+
+    while (true) {
+        std::cout << "\n";
+        std::cout << "  1 - Сгенерировать одиночный WAV (интерактивный выбор)\n";
+        std::cout << "  2 - Сгенерировать пакетный датасет\n";
+        std::cout << "  3 - ТЕСТ: свист дельфина (моно, отдельная модель)\n";
+        std::cout << "  0 - Выход\n";
+        std::cout << "Выбор: ";
+
+        std::string choice;
+        if (!std::getline(std::cin, choice)) break;
+        if (choice == "0") break;
+
+        if (choice == "1") {
+            generateSingleFiles(uca, fs);
+        } else if (choice == "2") {
+            generateDataset(uca, fs);
+        } else if (choice == "3") {
+            generateWhistleTest(fs);
+        } else {
+            std::cout << "Неизвестный выбор.\n";
+        }
+    }
+
+    std::cout << "Bye.\n";
+    return 0;
+}
+
+
+
+
+
+// files\deepfar\simulator\params.h
+#pragma once
+#include <cstdint>
+#include "types.h"
+
+// ============================================================
+//  ЕДИНЫЙ ИСТОЧНИК ПАРАМЕТРОВ.
+//
+//  ВСЕ ЧИСЛОВЫЕ ЗНАЧЕНИЯ — ЗДЕСЬ.
+//  Структуры данных (PropellerParams, EngineParams, OceanNoiseParams)
+//  находятся в своих заголовках. Они описывают СХЕМУ полей,
+//  а конкретные значения берутся отсюда.
+//
+//  СЕКЦИЯ 1 — фиксированные значения (эталон для одиночных WAV).
+//  СЕКЦИЯ 2 (namespace ds) — диапазоны для датасета.
+// ============================================================
+
+namespace hydro
+{
+    // ============================================================
+    //  СЕКЦИЯ 1. ФИКСИРОВАННЫЕ ЗНАЧЕНИЯ (эталон)
+    // ============================================================
+
+    // ---------- ОБЩИЕ ПАРАМЕТРЫ СЦЕНЫ ----------
+
+    constexpr int SCENE_DURATION_SEC = 5;
+    constexpr float SCENE_AZIMUTH_DEG = 45.0f;
+
+    // ---------- ШУМ ПРИЁМНИКА (глобальный, внутри Propagation) ----------
+    // Чем БОЛЬШЕ число — тем ТИШЕ шум.
+    //   +120 → шум 0 | +40 → почти чисто | +10 → заметный
+    //   0 → шум = сигнал | -10 → сигнал на грани | -40 → только шум
+    constexpr float SCENE_RECEIVER_SNR_DB = 30.0f;
+
+    // ============================================================
+    //  ПАРАМЕТРЫ ИСТОЧНИКА «ВИНТ ПЛ» (PropellerSubmarine)
+    // ============================================================
+
+    constexpr int PROP_NUM_BLADES = 7;
+    constexpr float PROP_RPM = 400.0f;
+    constexpr float PROP_DEPTH_M = 100.0f;
+    constexpr int PROP_NUM_HARMONICS = 6;
+    constexpr float PROP_MODULATION_DEPTH = 0.2f;
+    constexpr float PROP_MODULATION_HZ = 0.3f;
+    constexpr float PROP_CAVITATION = 0.3f;
+    constexpr float PROP_SNR_DB = 30.0f;
+    constexpr uint32_t PROP_SEED = 12345;
+
+    // ============================================================
+    //  ПАРАМЕТРЫ ИСТОЧНИКА «ДВИГАТЕЛЬ ПЛ» (EngineSubmarine)
+    // ============================================================
+
+    constexpr float ENG_RPM = 300.0f;
+    constexpr int ENG_NUM_HARMONICS = 4;
+    constexpr int ENG_NUM_RESONANCES = 3;
+    constexpr float ENG_MECH_NOISE_LEVEL = 0.2f;
+    constexpr float ENG_SNR_DB = 30.0f;
+    constexpr uint32_t ENG_SEED = 54321;
+
+
+    // ============================================================
+    //  ПАРАМЕТРЫ ДЕЛЬФИНА-АФАЛИНЫ (Dolphin, Tursiops truncatus)
+    // ============================================================
+
+    // --- Свисты (коммуникация) ---
+    constexpr int DOLPHIN_WHISTLES_PER_SEC = 3;
+    constexpr float DOLPHIN_WHISTLE_DUR_MIN = 0.4f;
+    constexpr float DOLPHIN_WHISTLE_DUR_MAX = 0.8f;
+    constexpr float DOLPHIN_WHISTLE_FREQ_MIN = 2000.0f;
+    constexpr float DOLPHIN_WHISTLE_FREQ_MAX = 9000.0f;
+    constexpr float DOLPHIN_WHISTLE_SWEEP = 0.6f;
+    constexpr int DOLPHIN_NUM_HARMONICS = 2;
+
+    // --- Щелчки (эхолокация, суррогатные) ---
+    constexpr float DOLPHIN_CLICK_RATE = 1.0f; // серий в секунду
+    constexpr float DOLPHIN_CLICK_DUR_US = 100.0f; // мкс
+    constexpr float DOLPHIN_CLICK_FREQ_MIN = 1000.0f;
+    constexpr float DOLPHIN_CLICK_FREQ_MAX = 8000.0f;
+    constexpr int DOLPHIN_CLICKS_PER_TRAIN = 3;
+
+    // --- Burst pulses (жужжание) ---
+    constexpr float DOLPHIN_BURST_RATE = 0.3f; // вспышек в секунду
+    constexpr float DOLPHIN_BURST_DUR_MIN = 0.3f;
+    constexpr float DOLPHIN_BURST_DUR_MAX = 1.0f;
+    constexpr float DOLPHIN_BURST_CLICK_US = 500.0f; // интервал между щелчками, мкс
+    constexpr float DOLPHIN_BURST_FREQ_MIN = 2000.0f;
+    constexpr float DOLPHIN_BURST_FREQ_MAX = 8000.0f;
+
+    // --- Общие ---
+    constexpr float DOLPHIN_SNR_DB = 30.0f;
+    constexpr uint32_t DOLPHIN_SEED = 77777;
+
+
+    // ============================================================
+    //  ПАРАМЕТРЫ ШУМА ОКЕАНА (OceanNoise). ЭТАП 1: всплески + эхо + волны.
+    // ============================================================
+
+    constexpr float OCEAN_LEVEL = 0.5f;
+
+    // Фон (выключен).
+    // Фон (включён — сшивает волны между собой).
+    constexpr float OCEAN_RUMBLE_WEIGHT = 0.15f;
+    constexpr float OCEAN_MID_WEIGHT = 0.10f;
+    constexpr float OCEAN_HISS_WEIGHT = 0.05f;
+
+    // Насколько фон модулируется волнами (0 = ровный, 1 = сильно дышит).
+    constexpr float OCEAN_BG_MODULATION = 0.7f;
+
+    constexpr float OCEAN_RUMBLE_SLOPE = 0.97f;
+    constexpr float OCEAN_MID_SLOPE = 0.65f;
+    constexpr float OCEAN_HISS_SLOPE = 0.25f;
+
+    // Спайки.
+    // constexpr float OCEAN_SPIKE_RATE        = 3.0f;
+    constexpr float OCEAN_SPIKE_RATE = 0.0f;
+    constexpr float OCEAN_SPIKE_AMP = 0.5f;
+    constexpr float OCEAN_SPIKE_SPATIAL_FRAC = 0.9f;
+
+    constexpr float OCEAN_DROP_TAU_MIN_MS = 8.0f;
+    constexpr float OCEAN_DROP_TAU_MAX_MS = 20.0f;
+
+    constexpr float OCEAN_BUBBLE_TAU_MIN_MS = 40.0f;
+    constexpr float OCEAN_BUBBLE_TAU_MAX_MS = 90.0f;
+    constexpr float OCEAN_BUBBLE_F0_MIN = 500.0f;
+    constexpr float OCEAN_BUBBLE_F0_MAX = 1200.0f;
+    constexpr float OCEAN_BUBBLE_F1_MIN = 150.0f;
+    constexpr float OCEAN_BUBBLE_F1_MAX = 350.0f;
+
+    constexpr float OCEAN_CLICK_TAU_MIN_MS = 4.0f;
+    constexpr float OCEAN_CLICK_TAU_MAX_MS = 10.0f;
+
+    // Эхо.
+    constexpr int OCEAN_ECHO_COUNT = 2;
+    constexpr float OCEAN_ECHO_DELAY_MIN_MS = 80.0f;
+    constexpr float OCEAN_ECHO_DELAY_MAX_MS = 350.0f;
+    constexpr float OCEAN_ECHO_GAIN_MIN = 0.40f;
+    constexpr float OCEAN_ECHO_GAIN_MAX = 0.75f;
+    constexpr float OCEAN_ECHO_AZ_SPREAD_DEG = 55.0f;
+
+    // Волны.
+    constexpr float OCEAN_WAVE_RATE = 0.35f; // 1 волна раз в 2.9 секунды
+    constexpr float OCEAN_WAVE_AMP = 0.25f;
+    constexpr float OCEAN_WAVE_DURATION_MIN_S = 1.5f;
+    constexpr float OCEAN_WAVE_DURATION_MAX_S = 2.5f;
+    constexpr float OCEAN_WAVE_SPATIAL_FRAC = 0.9f;
+
+    // Модуляция (выключена).
+    constexpr float OCEAN_MODULATION_DEPTH = 0.0f;
+    constexpr float OCEAN_MODULATION_HZ = 0.15f;
+
+    constexpr uint32_t OCEAN_SEED = 777;
+
+    // ============================================================
+    //  СЕКЦИЯ 2. ДИАПАЗОНЫ ДЛЯ ДАТАСЕТА.
+    //  Используются ТОЛЬКО в generator.cpp (пункт «2»).
+    // ============================================================
+
+    namespace ds
+    {
+        // --- Винт: сигнал ---
+        constexpr int PROP_NUM_BLADES_MIN = 5;
+        constexpr int PROP_NUM_BLADES_MAX = 9;
+        constexpr float PROP_RPM_MIN = 150.0f;
+        constexpr float PROP_RPM_MAX = 500.0f;
+        constexpr int PROP_NUM_HARMONICS_MIN = 4;
+        constexpr int PROP_NUM_HARMONICS_MAX = 8;
+        constexpr float PROP_MOD_DEPTH_MIN = 0.1f;
+        constexpr float PROP_MOD_DEPTH_MAX = 0.4f;
+        constexpr float PROP_MOD_HZ_MIN = 0.1f;
+        constexpr float PROP_MOD_HZ_MAX = 0.5f;
+
+        // --- Винт: шум ---
+        constexpr float PROP_CAVITATION_MIN = 0.1f;
+        constexpr float PROP_CAVITATION_MAX = 0.5f;
+        constexpr float PROP_SNR_DB_MIN = 20.0f;
+        constexpr float PROP_SNR_DB_MAX = 40.0f;
+
+        // --- Двигатель: сигнал ---
+        constexpr float ENG_RPM_MIN = 200.0f;
+        constexpr float ENG_RPM_MAX = 800.0f;
+        constexpr int ENG_NUM_HARMONICS_MIN = 2;
+        constexpr int ENG_NUM_HARMONICS_MAX = 6;
+        constexpr int ENG_NUM_RESONANCES_MIN = 0;
+        constexpr int ENG_NUM_RESONANCES_MAX = 3;
+
+        // --- Двигатель: шум ---
+        constexpr float ENG_MECH_NOISE_MIN = 0.1f;
+        constexpr float ENG_MECH_NOISE_MAX = 0.4f;
+        constexpr float ENG_SNR_DB_MIN = 20.0f;
+        constexpr float ENG_SNR_DB_MAX = 40.0f;
+
+
+        // --- Дельфин: свисты ---
+        constexpr int   DOLPHIN_WHISTLES_PER_SEC_MIN = 2;
+        constexpr int   DOLPHIN_WHISTLES_PER_SEC_MAX = 5;
+        constexpr float DOLPHIN_WHISTLE_FREQ_MIN_MIN = 1500.0f;
+        constexpr float DOLPHIN_WHISTLE_FREQ_MIN_MAX = 2500.0f;
+        constexpr float DOLPHIN_WHISTLE_FREQ_MAX_MIN = 7000.0f;
+        constexpr float DOLPHIN_WHISTLE_FREQ_MAX_MAX = 10000.0f;
+
+        // --- Дельфин: щелчки ---
+        constexpr float DOLPHIN_CLICK_RATE_MIN = 0.3f;
+        constexpr float DOLPHIN_CLICK_RATE_MAX = 2.0f;
+
+        // --- Дельфин: burst pulses ---
+        constexpr float DOLPHIN_BURST_RATE_MIN = 0.1f;
+        constexpr float DOLPHIN_BURST_RATE_MAX = 0.6f;
+
+        // --- Дельфин: SNR ---
+        constexpr float DOLPHIN_SNR_DB_MIN = 20.0f;
+        constexpr float DOLPHIN_SNR_DB_MAX = 40.0f;
+
+
+        // --- Сцена ---
+        constexpr float SCENE_AZIMUTH_MIN = 0.0f;
+        constexpr float SCENE_AZIMUTH_MAX = 359.9f;
+        constexpr float SCENE_RECEIVER_SNR_MIN = 20.0f;
+        constexpr float SCENE_RECEIVER_SNR_MAX = 40.0f;
+
+        // --- Шум океана (для датасета, шире, чем фиксированный) ---
+        //   От почти полного штиля до сильного шторма.
+        constexpr float OCEAN_LEVEL_MIN = 0.0f;
+        constexpr float OCEAN_LEVEL_MAX = 0.6f;
+
+        //   Всплески — от «спокойно» до «дождя» (часто).
+        constexpr float OCEAN_SPIKE_RATE_MIN = 0.1f;
+        constexpr float OCEAN_SPIKE_RATE_MAX = 5.0f;
+
+        //   Модуляция — глубина и частота.
+        constexpr float OCEAN_MOD_DEPTH_MIN = 0.1f;
+        constexpr float OCEAN_MOD_DEPTH_MAX = 0.5f;
+        constexpr float OCEAN_MOD_HZ_MIN = 0.05f;
+        constexpr float OCEAN_MOD_HZ_MAX = 0.5f;
+    } // namespace ds
+} // namespace hydro
+
+
+
+
+
+// files\deepfar\simulator\core\dolphin_whistle_test.cpp
+#include "dolphin_whistle_test.h"
+#include "math_constants.h"
+
+#include <cmath>
+#include <algorithm>
+
+namespace hydro
+{
+    DolphinWhistleTest::DolphinWhistleTest(const DolphinWhistleTestParams& p)
+        : p_(p), rng_(p.seed)
+    {
+    }
+
+    void DolphinWhistleTest::setParams(const DolphinWhistleTestParams& p)
+    {
+        p_ = p;
+        rng_.seed(p.seed);
+    }
+
+    // ============================================================
+    //  Рендер одной фразы.
+    //
+    //  Основная F0 плавно едет по форме (нисходящая / восходящая / U).
+    //  В хвосте (u > tailStartFrac) F0 уходит в низ (до fEnd × tailEndFrac).
+    //  На каждом отсчёте — 3 гармоники (2×, 3×, 4×) с базовыми
+    //  уровнями harm1Db/harm2Db/harm3Db.
+    // ============================================================
+    void DolphinWhistleTest::renderPhrase(std::vector<float>& buffer,
+                                          int numSamples,
+                                          Phrase& ph)
+    {
+        if (ph.lengthSamples <= 0) return;
+
+        const float fs = p_.fs;
+        const float invFs = 1.0f / fs;
+        const float durSec = static_cast<float>(ph.lengthSamples) * invFs;
+
+        const float h1 = std::pow(10.0f, p_.harm1Db / 20.0f);
+        const float h2 = std::pow(10.0f, p_.harm2Db / 20.0f);
+        const float h3 = std::pow(10.0f, p_.harm3Db / 20.0f);
+
+        float phaseMain = ph.phase;
+        float phaseH[3] = {
+            ph.phase * 0.7f, ph.phase * 0.3f, ph.phase * 0.5f
+        };
+
+        ph.fInstTrace.assign(ph.lengthSamples, 0.0f);
+
+        for (int n = 0; n < ph.lengthSamples; ++n)
+        {
+            const int idx = ph.sampleStart + n;
+            if (idx < 0 || idx >= numSamples) continue;
+
+            const float tLocal = static_cast<float>(n) * invFs;
+            const float u = tLocal / durSec;
+
+            // --- Основная F0 по форме ---
+            float fBase;
+            const float s = 0.5f * (1.0f - std::cos(PI_F * u));
+
+            if (ph.shape == PhraseShape::Descending)
+                fBase = ph.fStart + (ph.fEnd - ph.fStart) * s;
+            else if (ph.shape == PhraseShape::Ascending)
+                fBase = ph.fEnd + (ph.fStart - ph.fEnd) * s;
+            else // UShape
+            {
+                const float mid = 0.5f * (ph.fStart + ph.fEnd);
+                if (u < 0.5f)
+                {
+                    const float v = u * 2.0f;
+                    const float sv = 0.5f * (1.0f - std::cos(PI_F * v));
+                    fBase = ph.fStart + (mid - ph.fStart) * sv;
+                }
+                else
+                {
+                    const float v = (u - 0.5f) * 2.0f;
+                    const float sv = 0.5f * (1.0f - std::cos(PI_F * v));
+                    fBase = mid + (ph.fStart - mid) * sv;
+                }
+            }
+
+            // --- Хвост: уход в низ ---
+            float fInst = fBase;
+            const bool inTail = (u > p_.tailStartFrac);
+            if (inTail)
+            {
+                const float v = (u - p_.tailStartFrac)
+                    / (1.0f - p_.tailStartFrac);
+                const float sv = 0.5f * (1.0f - std::cos(PI_F * v));
+                const float fTail = ph.fEnd * p_.tailEndFrac;
+                fInst = fBase + (fTail - fBase) * sv;
+            }
+
+            // --- Вибрато ---
+            const float vibMain = p_.vibDepthHz * std::sin(TWO_PI_F * p_.vibRateHz * tLocal);
+            fInst += vibMain;
+
+            // Ограничиваем сверху, чтобы не упирался в Найквист
+            if (fInst > p_.fMaxLimit) fInst = p_.fMaxLimit;
+
+            ph.fInstTrace[n] = fInst;
+
+            // --- Огибающая ---
+            float env = 1.0f;
+            if (u < p_.riseFrac)
+                env = 0.5f * (1.0f - std::cos(PI_F * u / p_.riseFrac));
+            else if (u > 1.0f - p_.fallFrac)
+            {
+                const float v = (1.0f - u) / p_.fallFrac;
+                env = 0.5f * (1.0f - std::cos(PI_F * v));
+            }
+
+            // --- AM ---
+            const float am = 1.0f
+                - p_.amDepth * 0.5f
+                + p_.amDepth * 0.5f
+                * std::sin(TWO_PI_F * p_.amRateHz * tLocal);
+
+            // --- Основной тон ---
+            phaseMain += TWO_PI_F * fInst * invFs;
+            if (phaseMain > TWO_PI_F) phaseMain -= TWO_PI_F;
+            float sig = std::sin(phaseMain);
+
+            // Гармоники 2×, 3×, 4× — простые, тихие.
+            // Стрёкот делается отдельно, в renderCrackleForPhrase.
+            const float gains[3] = {h1, h2, h3};
+            for (int k = 0; k < 3; ++k)
+            {
+                const float fH = fInst * float(k + 2);
+                if (fH >= fs * 0.45f) break;
+
+                phaseH[k] += TWO_PI_F * fH * invFs;
+                if (phaseH[k] > TWO_PI_F) phaseH[k] -= TWO_PI_F;
+
+                sig += gains[k] * std::sin(phaseH[k]);
+            }
+
+            buffer[idx] += sig * env * am;
+        }
+    }
+
+    // ============================================================
+    //  Эхо одной фразы.
+    //  Повторяет F0-траекторию, но тише, чуть ниже и растянуто.
+    // ============================================================
+    void DolphinWhistleTest::renderEchoForPhrase(std::vector<float>& buffer,
+                                                 int numSamples,
+                                                 const Phrase& ph)
+    {
+        if (ph.fInstTrace.empty()) return;
+
+        const float fs = p_.fs;
+        const float invFs = 1.0f / fs;
+
+        const int nEcho = std::max(1, p_.echoCount);
+        const float gains[3] = {
+            std::pow(10.0f, p_.echoGain1Db / 20.0f),
+            std::pow(10.0f, p_.echoGain2Db / 20.0f),
+            std::pow(10.0f, p_.echoGain3Db / 20.0f)
+        };
+
+        for (int e = 0; e < nEcho && e < 1; ++e)
+        {
+            const float delay = p_.echoDelayMinMs * 0.001f;
+            const int delaySamples = static_cast<int>(delay * fs);
+            const float gain = gains[e];
+            const float pitch = p_.echoPitchFactor;
+            const float stretch = p_.echoStretch;
+
+            const int echoLen = static_cast<int>(ph.lengthSamples * stretch);
+            const float invEchoDur = 1.0f
+                / (static_cast<float>(echoLen) * invFs);
+
+            float phaseMain = ph.phase * 0.5f;
+            float phaseH[2] = {ph.phase * 0.3f, ph.phase * 0.8f};
+
+            for (int n = 0; n < echoLen; ++n)
+            {
+                const int idx = ph.sampleStart + delaySamples + n;
+                if (idx < 0 || idx >= numSamples) continue;
+
+                const float tLocal = static_cast<float>(n) * invFs;
+                const float u = tLocal * invEchoDur;
+
+                const float srcU = u / stretch;
+                if (srcU < 0.0f || srcU >= 1.0f) continue;
+                const int srcIdx = static_cast<int>(srcU
+                    * static_cast<float>(ph.lengthSamples));
+                if (srcIdx < 0
+                    || srcIdx >= int(ph.fInstTrace.size()))
+                    continue;
+
+                const float fInst = ph.fInstTrace[srcIdx] * pitch;
+                const float env = std::exp(-u * 1.5f);
+
+                phaseMain += TWO_PI_F * fInst * invFs;
+                if (phaseMain > TWO_PI_F) phaseMain -= TWO_PI_F;
+                float sig = std::sin(phaseMain);
+
+                for (int k = 0; k < 2 && k < p_.numHarmonics; ++k)
+                {
+                    const float fH = fInst * float(k + 2);
+                    if (fH >= fs * 0.45f) break;
+                    phaseH[k] += TWO_PI_F * fH * invFs;
+                    if (phaseH[k] > TWO_PI_F) phaseH[k] -= TWO_PI_F;
+                    const float a = 0.4f / float(k + 1);
+                    sig += a * std::sin(phaseH[k]);
+                }
+
+                buffer[idx] += sig * env * gain;
+            }
+        }
+    }
+
+
+    // ============================================================
+    //  Стрёкот — ШУМОВАЯ АРХИТЕКТУРА (правильный BPF).
+    //
+    //  Шумовой источник — сумма синусов на случайных частотах
+    //  в полосе 4–8 кГц. Это даёт «звонкость» в П3.
+    //
+    //  Амплитуда пульсирует серией коротких гауссовых импульсов
+    //  с частотой 30–60 Гц. Каждый импульс — 1–3 мс.
+    // ============================================================
+    void DolphinWhistleTest::renderCrackleForPhrase(
+        std::vector<float>& buffer, int numSamples, const Phrase& ph)
+    {
+        if (!ph.hasCrackle) return;
+        if (p_.crackleLevel <= 0.0f) return;
+
+        const float fs = p_.fs;
+        const float invFs = 1.0f / fs;
+
+        // Начало стрёкота — с crackleStartU фразы, до конца.
+        const int crackleStart = ph.sampleStart
+            + static_cast<int>(ph.lengthSamples * p_.crackleStartU);
+        const int crackleEnd = ph.sampleStart + ph.lengthSamples;
+
+        const int totalLen = crackleEnd - crackleStart;
+        if (totalLen <= 0) return;
+
+        const float totalDurSec = static_cast<float>(totalLen) * invFs;
+
+        // --- Параметры серии (случайные) ---
+        std::uniform_real_distribution<float> pulseDist(
+            p_.cracklePulseHzMin, p_.cracklePulseHzMax);
+        std::uniform_real_distribution<float> phaseDist(0.0f, TWO_PI_F);
+
+        const float pulseHz = pulseDist(rng_);
+
+        // --- Шумовой источник: сумма синусов в полосе 4–8 кГц ---
+        // 16 синусов на случайных частотах в полосе.
+        constexpr int N_SINES = 16;
+        std::vector<float> sineFreqs(N_SINES);
+        std::vector<float> sinePhases(N_SINES);
+        std::uniform_real_distribution<float> freqDist(
+            p_.crackleBpfLowHz, p_.crackleBpfHighHz);
+        for (int k = 0; k < N_SINES; ++k)
+        {
+            sineFreqs[k] = freqDist(rng_);
+            sinePhases[k] = phaseDist(rng_);
+        }
+
+        // --- Серия гауссовых импульсов ---
+        // Моменты импульсов — с частотой pulseHz.
+        std::vector<float> pulseCenters;
+        {
+            const float period = 1.0f / pulseHz;
+            float t = 0.0f;
+            while (t < totalDurSec)
+            {
+                pulseCenters.push_back(t);
+                t += period;
+            }
+        }
+
+        // Длительность импульса (гауссова) — 1–3 мс.
+        // Берём среднее — 2 мс, tau = 1 мс.
+        const float tau = 0.001f;
+        const float invTau2 = 1.0f / (tau * tau);
+
+        // --- Рендер ---
+        for (int n = 0; n < totalLen; ++n)
+        {
+            const int idx = crackleStart + n;
+            if (idx < 0 || idx >= numSamples) continue;
+
+            const float tLocal = static_cast<float>(n) * invFs;
+            const float u = tLocal / totalDurSec;
+
+            // --- Огибающая серии ---
+            float env = 1.0f;
+            if (u < p_.crackleRiseFrac)
+                env = 0.5f * (1.0f - std::cos(PI_F * u
+                    / p_.crackleRiseFrac));
+            else if (u > 1.0f - p_.crackleFallFrac)
+            {
+                const float v = (1.0f - u) / p_.crackleFallFrac;
+                env = 0.5f * (1.0f - std::cos(PI_F * v));
+            }
+
+            // --- Пульсирующая огибающая ---
+            float pulseEnv = 0.0f;
+            for (float pc : pulseCenters)
+            {
+                const float dt = tLocal - pc;
+                if (dt < -0.005f || dt > 0.005f) continue;
+                const float g = std::exp(-(dt * dt) * invTau2);
+                if (g > pulseEnv) pulseEnv = g;
+            }
+            if (pulseEnv < 1e-4f) continue;
+
+            // --- Шумовой источник: сумма синусов ---
+            float carrier = 0.0f;
+            for (int k = 0; k < N_SINES; ++k)
+            {
+                carrier += std::sin(TWO_PI_F * sineFreqs[k]
+                    * tLocal + sinePhases[k]);
+            }
+            // Нормировка: 1/sqrt(N), чтобы RMS не рос.
+            carrier /= std::sqrt(static_cast<float>(N_SINES));
+
+            // --- Итог ---
+            buffer[idx] += carrier * pulseEnv * env * p_.crackleLevel;
+        }
+    }
+
+    // ============================================================
+    //  Шум моря — очень тихий, HP-фильтр (без НЧ-гула).
+    // ============================================================
+    void DolphinWhistleTest::renderSeaNoise(std::vector<float>& buffer,
+                                            int numSamples)
+    {
+        if (p_.seaNoiseLevel <= 0.0f) return;
+
+        const float fs = p_.fs;
+        const float invFs = 1.0f / fs;
+        const float fc = p_.seaNoiseHP;
+        const float a = std::exp(-TWO_PI_F * fc * invFs);
+        float lp = 0.0f;
+
+        for (int n = 0; n < numSamples; ++n)
+        {
+            const float t = static_cast<float>(n) * invFs;
+
+            const float white = gauss_(rng_);
+            lp = a * lp + (1.0f - a) * white;
+            const float hp = white - lp;
+
+            const float am = 1.0f
+                - p_.seaNoiseAmDepth * 0.5f
+                + p_.seaNoiseAmDepth * 0.5f
+                * std::sin(TWO_PI_F * p_.seaNoiseAmHz * t);
+
+            buffer[n] += hp * am * p_.seaNoiseLevel;
+        }
+    }
+
+    // ============================================================
+    //  Главный метод.
+    // ============================================================
+    void DolphinWhistleTest::generate(float* out, int numSamples)
+    {
+        if (numSamples <= 0) return;
+
+        for (int n = 0; n < numSamples; ++n) out[n] = 0.0f;
+
+        std::vector<float> buffer(numSamples, 0.0f);
+        rng_.seed(p_.seed);
+
+        const float fs = p_.fs;
+        const float totalDurSec = static_cast<float>(numSamples) / fs;
+
+        std::uniform_real_distribution<float> phraseDurDist(
+            p_.phraseDurMin, p_.phraseDurMax);
+        std::uniform_real_distribution<float> pauseDist(
+            p_.pauseMinMs * 0.001f, p_.pauseMaxMs * 0.001f);
+        std::uniform_real_distribution<float> fStartDist(
+            p_.fStartMin, p_.fStartMax);
+        std::uniform_real_distribution<float> fEndDist(
+            p_.fEndMin, p_.fEndMax);
+        std::uniform_real_distribution<float> phaseDist(0.0f, TWO_PI_F);
+        std::uniform_real_distribution<float> startSilenceDist(
+            p_.startSilenceMin, p_.startSilenceMax);
+        std::uniform_real_distribution<float> endSilenceDist(
+            p_.endSilenceMin, p_.endSilenceMax);
+        std::uniform_real_distribution<float> uniform01(0.0f, 1.0f);
+
+        const float tStart = startSilenceDist(rng_);
+        const float tEnd = totalDurSec - endSilenceDist(rng_);
+
+        std::vector<Phrase> phrases;
+
+        // --- Основные фразы ---
+        float t = tStart;
+        while (t < tEnd && int(phrases.size()) < p_.phraseCount)
+        {
+            const float phraseDur = phraseDurDist(rng_);
+            if (t + phraseDur > tEnd) break;
+
+            Phrase ph;
+            ph.sampleStart = static_cast<int>(t * fs);
+            ph.lengthSamples = static_cast<int>(phraseDur * fs);
+            ph.fStart = fStartDist(rng_);
+            ph.fEnd = fEndDist(rng_);
+            ph.phase = phaseDist(rng_);
+            ph.hasCrackle = (uniform01(rng_) < p_.crackleProb);
+            ph.shape = PhraseShape::Descending;
+
+            phrases.push_back(ph);
+            t += phraseDur + pauseDist(rng_);
+        }
+
+        // --- Альтернативные фразы (накладываются) ---
+        for (int k = 0; k < p_.altPhraseCount; ++k)
+        {
+            const float phraseDur = phraseDurDist(rng_);
+            const float tRange = tEnd - tStart - phraseDur;
+            if (tRange <= 0.0f) break;
+            const float tPos = tStart + uniform01(rng_) * tRange;
+
+            Phrase ph;
+            ph.sampleStart = static_cast<int>(tPos * fs);
+            ph.lengthSamples = static_cast<int>(phraseDur * fs);
+            ph.fStart = fStartDist(rng_);
+            ph.fEnd = fEndDist(rng_);
+            ph.phase = phaseDist(rng_);
+            ph.hasCrackle = (uniform01(rng_) < p_.crackleProb);
+            ph.shape = (k % 2 == 0)
+                           ? PhraseShape::UShape
+                           : PhraseShape::Ascending;
+
+            phrases.push_back(ph);
+        }
+
+        renderSeaNoise(buffer, numSamples);
+
+        for (auto& ph : phrases)
+        {
+            renderPhrase(buffer, numSamples, ph);
+            renderEchoForPhrase(buffer, numSamples, ph);
+            renderCrackleForPhrase(buffer, numSamples, ph);
+        }
+
+        // --- Нормализация по пику к 0.95 ---
+        float maxAbs = 0.0f;
+        for (int n = 0; n < numSamples; ++n)
+        {
+            const float a = std::fabs(buffer[n]);
+            if (a > maxAbs) maxAbs = a;
+        }
+        const float scale = (maxAbs > 1e-9f) ? (0.95f / maxAbs) : 1.0f;
+
+        for (int n = 0; n < numSamples; ++n)
+            out[n] = buffer[n] * scale;
+    }
+} // namespace hydro
+
+
+
+
+
+// files\deepfar\simulator\core\dolphin_whistle_test.h
+#pragma once
+#include <vector>
+#include <cstdint>
+#include <random>
+
+// ============================================================
+//  DolphinWhistleTest — модель свиста дельфина.
+//
+//  v9: СВИСТ + ЭХО + СТРЁКОТ (импульсный).
+//
+//  Структура:
+//    1. Начальная тишина.
+//    2. Серия фраз (нисходящие + U-образный + восходящий).
+//    3. Каждая фраза:
+//       - основной тон с ЧМ и вибрато;
+//       - 3 гармоники (2×, 3×, 4×);
+//       - огибающая с плавным входом и выходом.
+//    4. Эхо каждой фразы — задержка 80 мс.
+//    5. Стрёкот — серия коротких звонких импульсов в конце фразы.
+//    6. Конечная тишина.
+// ============================================================
+
+namespace hydro
+{
+    enum class PhraseShape
+    {
+        Descending,
+        Ascending,
+        UShape,
+    };
+
+    struct DolphinWhistleTestParams
+    {
+        float fs = 22050.0f;
+        float durationSec = 5.0f;
+
+        // --- Фразы ---
+        int phraseCount = 4;
+        int altPhraseCount = 2;
+        float phraseDurMin = 0.40f;
+        float phraseDurMax = 0.90f;
+
+        // --- F0 ---
+        float fStartMin = 2000.0f;
+        float fStartMax = 3000.0f;
+        float fEndMin = 800.0f;
+        float fEndMax = 1200.0f;
+
+        // --- Хвост ---
+        float tailStartFrac = 0.50f;
+        float tailEndFrac = 0.35f;
+
+        // --- Огибающая ---
+        float riseFrac = 0.15f;
+        float fallFrac = 0.25f;
+
+        // --- Тембр ---
+        int numHarmonics = 3;
+        float harm1Db = -20.0f; // Было -12.0, сделали тише
+        float harm2Db = -30.0f; // Было -18.0
+        float harm3Db = -40.0f; // Было -24.0
+        float harm4Db = -50.0f; // Было -30.0
+
+        // --- Ограничитель верхней частоты ---
+        float fMaxLimit = 6000.0f; // Чтобы свист не улетал в 11025 Гц
+
+        // --- Вибрато ---
+        float vibDepthHz = 10.0f;
+        float vibRateHz = 6.0f;
+
+        // --- AM ---
+        float amDepth = 0.10f;
+        float amRateHz = 3.0f;
+
+        // --- Паузы ---
+        float pauseMinMs = 200.0f;
+        float pauseMaxMs = 500.0f;
+
+        // --- Тишина ---
+        float startSilenceMin = 0.3f;
+        float startSilenceMax = 0.6f;
+        float endSilenceMin = 0.3f;
+        float endSilenceMax = 0.6f;
+
+        // --- Эхо ---
+        int echoCount = 1;
+        float echoDelayMinMs = 80.0f;
+        float echoDelayMaxMs = 80.0f;
+        float echoGain1Db = -15.0f;
+        float echoGain2Db = -22.0f;
+        float echoGain3Db = -28.0f;
+        float echoPitchFactor = 0.98f;
+        float echoStretch = 1.0f;
+
+
+        // --- Стрёкот: ШУМОВАЯ АРХИТЕКТУРА.
+        //
+        //  Не тон. Шум. BPF 4–8 кГц + пульсирующая огибающая
+        //  с частотой 30–60 Гц. Это — «треск».
+        // ---
+        // ============================================================
+        //  Стрёкот — параметры.
+        //  Модель: шум (сумма синусов в полосе 4–10 кГц)
+        //          × пульсация (серия коротких импульсов)
+        //          × огибающая серии.
+        // ============================================================
+
+        // Вероятность, что фраза закончится стрёкотом.
+        //   1.0 = всегда, 0.5 = в половине фраз, 0.0 = никогда.
+        float crackleProb = 1.0f;
+
+        // Общая громкость стрёкота.
+        //   Больше → громче. Меньше → тише.
+        //   Начните с 1.0. Если тихо — 2.0. Если громко — 0.5.
+        float crackleLevel = 2.0f;
+
+        // Нижняя граница полосы шумового источника (Гц).
+        //   Это — «низ» тембра стрёкота.
+        //   Меньше → глуше, больше → выше.
+        //   4000 — хорошая отправная точка.
+        float crackleBpfLowHz = 2000.0f;
+
+        // Верхняя граница полосы шумового источника (Гц).
+        //   Это — «верх» тембра. Чем выше — тем звонче.
+        //   Внимание: не должна превышать 11025 Гц
+        //   (половина частоты дискретизации 22050).
+        //   10000 — близко к максимуму, очень звонко.
+        //   Если «слишком звонко» — 9000.
+        float crackleBpfHighHz = 9000.0f;
+
+        // Частота пульсации (трещания) — МИНИМУМ (Гц).
+        //   Это — «как часто идут щелчки».
+        //   Больше → чаще. Меньше → реже.
+        //   50 — 50 щелчков в секунду.
+        float cracklePulseHzMin = 50.0f;
+
+        // Частота пульсации (трещания) — МАКСИМУМ (Гц).
+        //   Каждая серия получает случайную частоту
+        //   в диапазоне [Min, Max].
+        //   Если хотите одинаковую частоту — сделайте Min = Max.
+        float cracklePulseHzMax = 80.0f;
+
+        // Длительность ОДНОГО импульса (щелчка) — МИНИМУМ (мс).
+        //   Это — «как долго звучит каждый щелчок».
         //   Меньше → короче, резче. Больше → длиннее, мягче.
         //   1.0 мс — резко. 5.0 мс — мягко.
         float cracklePulseDurMinMs = 1.0f;
@@ -298,903 +1237,3 @@ namespace hydro
 
                         // Смотрим в кольцевой буфер назад на dInt отсчётов.
                         // histPos указывает на «следующую свободную» ячейку,
-                        // значит последний записанный — (histPos-1+HIST)%HIST.
-                        auto histAt = [&](int back) -> float
-                        {
-                            // back >= 0 — назад на back отсчётов от последнего.
-                            int p = (histPos - 1 - back + 2 * HIST) % HIST;
-                            return bandHist[p];
-                        };
-
-                        // band с задержкой dS = (1 - dFrac) * band[dInt] +
-                        //                        dFrac * band[dInt + 1]
-                        // где band[dInt] — это signal на dInt отсчётов назад.
-                        const float b0 = histAt(dInt < 0 ? 0 : dInt);
-                        const float b1 = histAt(dInt < 0 ? 0 : dInt + 1);
-                        const float delayed = (1.0f - dFrac) * b0 +
-                            dFrac * b1;
-
-                        // Пишем: направленность × задержанный сигнал
-                        //       + малый шум приёмника.
-                        const float main = delayed * gDir * (1.0f - RECEIVER_NOISE_MIX);
-                        const float noise = noiseBand[ch] * RECEIVER_NOISE_MIX;
-                        out[ch][idx] += amp * env * (main + noise);
-                    }
-                }
-                else
-                {
-                    // Без азимута: общий band + шум приёмника в каждый канал.
-                    for (int ch = 0; ch < NUM_CHANNELS; ++ch)
-                    {
-                        const float main = band * (1.0f - RECEIVER_NOISE_MIX);
-                        const float noise = noiseBand[ch] * RECEIVER_NOISE_MIX;
-                        out[ch][idx] += amp * env * (main + noise);
-                    }
-                }
-            }
-        }
-    } // namespace
-
-    // ------------------------------------------------------------
-
-    OceanNoise::OceanNoise(const OceanNoiseParams& p) : p_(p)
-    {
-    }
-
-    // ============================================================
-    //  Фоновый шум: три слоя (rumble/mid/hiss) — как было.
-    // ============================================================
-    void OceanNoise::generateBackgroundChannel(std::vector<float>& outChannel,
-                                               int numSamples,
-                                               float /*fs*/,
-                                               uint32_t channelSeed)
-    {
-        outChannel.assign(numSamples, 0.0f);
-        if (p_.rumbleWeight <= 0.0f && p_.midWeight <= 0.0f && p_.hissWeight <= 0.0f)
-            return;
-
-        std::mt19937 rng(channelSeed);
-        std::normal_distribution<float> gauss(0.0f, 1.0f);
-        float rS = 0.0f, mS = 0.0f, hS = 0.0f;
-        const float wR = p_.rumbleWeight, wM = p_.midWeight, wH = p_.hissWeight;
-        const float norm = 1.0f / std::sqrt(wR * wR + wM * wM + wH * wH + 1e-6f);
-
-        for (int n = 0; n < numSamples; ++n)
-        {
-            const float white = gauss(rng);
-
-            // Однополюсные ФНЧ (как было).
-            rS = p_.rumbleSlope * rS + (1.0f - p_.rumbleSlope) * white;
-            mS = p_.midSlope * mS + (1.0f - p_.midSlope) * white;
-            hS = p_.hissSlope * hS + (1.0f - p_.hissSlope) * white;
-
-            const float gR = 1.0f / std::sqrt(1.0f - p_.rumbleSlope * p_.rumbleSlope + 1e-6f);
-            const float gM = 1.0f / std::sqrt(1.0f - p_.midSlope * p_.midSlope + 1e-6f);
-            const float gH = 1.0f / std::sqrt(1.0f - p_.hissSlope * p_.hissSlope + 1e-6f);
-
-            const float r = rS * gR * wR;
-            const float m = mS * gM * wM;
-            const float h = hS * gH * wH;
-            outChannel[n] = (r + m + h) * norm * p_.level;
-        }
-    }
-
-    // ============================================================
-    //  Всплески — БЕЗ ИЗМЕНЕНИЙ.
-    // ============================================================
-    void OceanNoise::renderSpike(std::vector<float>& buffer,
-                                 int numSamples,
-                                 float fs,
-                                 int startSample,
-                                 const OceanNoise::Spike& s,
-                                 std::mt19937& rng)
-    {
-        std::normal_distribution<float> gauss(0.0f, 1.0f);
-        const float tau = std::max(1e-4f, s.tauSec);
-        const int len = std::min(numSamples - startSample,
-                                 static_cast<int>(5.0f * tau * fs) + 1);
-
-        for (int k = 0; k < len; ++k)
-        {
-            const float t = static_cast<float>(k) / fs;
-            const float env = std::exp(-(t / tau) * (t / tau));
-            float sig = 0.0f;
-            if (s.type == 1)
-            {
-                const float T = 3.0f * tau;
-                const float u = std::min(1.0f, t / T);
-                const float f = s.f0 + (s.f1 - s.f0) * u;
-                sig = std::sin(TWO_PI_F * f * t + s.phase);
-            }
-            else
-            {
-                sig = gauss(rng);
-            }
-            buffer[startSample + k] += s.amplitude * env * sig;
-        }
-    }
-
-    // ============================================================
-    //  Волна: 4 слоя полосового шума с индивидуальными огибающими.
-    //
-    //  Это — ключевая замена. Было: 4 синуса × Hann.
-    //  Стало: 4 полосовых шумовых слоя, у каждого attack/decay
-    //         и сдвиг по времени (пена и шелест запаздывают).
-    // ============================================================
-    void OceanNoise::renderWave(std::array<std::vector<float>, NUM_CHANNELS>& out,
-                                int numSamples,
-                                float fs,
-                                const OceanNoise::Wave& w,
-                                const OceanNoiseParams& p,
-                                const UcaGeometry& uca,
-                                float soundSpeed,
-                                std::mt19937& rng)
-    {
-        if (w.lengthSamples <= 0) return;
-
-        const float A = w.amplitude;
-
-        renderLayer(out, numSamples, fs, w, uca, soundSpeed,
-                    p.rumbleLow, p.rumbleHigh,
-                    p.rumbleAttack, p.rumbleDecay,
-                    0.0f, A * p.rumbleMix, rng);
-
-        renderLayer(out, numSamples, fs, w, uca, soundSpeed,
-                    p.bodyLow, p.bodyHigh,
-                    p.bodyAttack, p.bodyDecay,
-                    0.0f, A * p.bodyMix, rng);
-
-        renderLayer(out, numSamples, fs, w, uca, soundSpeed,
-                    p.foamLow, p.foamHigh,
-                    p.foamAttack, p.foamDecay,
-                    p.foamDelay, A * p.foamMix, rng);
-
-        renderLayer(out, numSamples, fs, w, uca, soundSpeed,
-                    p.hissLow, p.hissHigh,
-                    p.hissAttack, p.hissDecay,
-                    p.hissDelay, A * p.hissMix, rng);
-    }
-
-    // ============================================================
-    //  Генерация спайков — БЕЗ ИЗМЕНЕНИЙ.
-    // ============================================================
-    std::vector<OceanNoise::Spike>
-    OceanNoise::generateSpikes(int numSamples, float fs, uint32_t seed)
-    {
-        std::vector<Spike> spikes;
-        if (p_.spikeRate <= 0.0f || p_.spikeAmp <= 0.0f) return spikes;
-
-        std::mt19937 rng(seed);
-        std::uniform_real_distribution<float> uniform01(0.0f, 1.0f);
-        std::uniform_real_distribution<float> azDist(0.0f, 359.9f);
-        std::uniform_real_distribution<float> ampJitter(0.6f, 1.4f);
-        std::uniform_real_distribution<float> phaseDist(0.0f, TWO_PI_F);
-        std::uniform_int_distribution<int> typeDist(0, 2);
-
-        const float durationSec = static_cast<float>(numSamples) / fs;
-        std::exponential_distribution<float> expDist(p_.spikeRate);
-
-        float t = 0.0f;
-        while (t < durationSec)
-        {
-            t += expDist(rng);
-            if (t >= durationSec) break;
-
-            Spike s;
-            s.sampleIndex = static_cast<int>(t * fs);
-            s.azimuthDeg = (uniform01(rng) < p_.spikeSpatialFrac) ? azDist(rng) : -1.0f;
-            s.type = typeDist(rng);
-            s.amplitude = p_.spikeAmp * ampJitter(rng);
-            s.phase = phaseDist(rng);
-
-            if (s.type == 0)
-            {
-                s.tauSec = (p_.dropTauMinMs + uniform01(rng) *
-                    (p_.dropTauMaxMs - p_.dropTauMinMs)) * 0.001f;
-                s.f0 = s.f1 = 0.0f;
-            }
-            else if (s.type == 1)
-            {
-                s.tauSec = (p_.bubbleTauMinMs + uniform01(rng) *
-                    (p_.bubbleTauMaxMs - p_.bubbleTauMinMs)) * 0.001f;
-                s.f0 = p_.bubbleFreqStartMin + uniform01(rng) *
-                    (p_.bubbleFreqStartMax - p_.bubbleFreqStartMin);
-                s.f1 = p_.bubbleFreqEndMin + uniform01(rng) *
-                    (p_.bubbleFreqEndMax - p_.bubbleFreqEndMin);
-            }
-            else
-            {
-                s.tauSec = (p_.clickTauMinMs + uniform01(rng) *
-                    (p_.clickTauMaxMs - p_.clickTauMinMs)) * 0.001f;
-                s.f0 = s.f1 = 0.0f;
-            }
-            spikes.push_back(s);
-        }
-        return spikes;
-    }
-
-    // ============================================================
-    //  Генерация волн: регулярный поток с джиттером.
-    //
-    //  Было: exponential_distribution(waveRate) — интервалы
-    //        экспоненциальные, первая волна может уехать далеко.
-    //
-    //  Стало: средний период = 1/waveRate, ±40% джиттера,
-    //         первая волна в t=0.
-    // ============================================================
-    std::vector<OceanNoise::Wave>
-    OceanNoise::generateWaves(int numSamples, float fs, uint32_t seed)
-    {
-        std::vector<Wave> waves;
-        if (p_.waveRate <= 0.0f || p_.waveAmp <= 0.0f) return waves;
-
-        std::mt19937 rng(seed);
-        std::uniform_real_distribution<float> uniform01(0.0f, 1.0f);
-        std::uniform_real_distribution<float> azDist(0.0f, 359.9f);
-        std::uniform_real_distribution<float> phaseDist(0.0f, TWO_PI_F);
-        std::uniform_real_distribution<float> ampJitter(0.7f, 1.3f);
-
-        const float durationSec = static_cast<float>(numSamples) / fs;
-        const float meanPeriod = 1.0f / p_.waveRate;
-        const float jitterRange = 0.4f * meanPeriod;
-        std::uniform_real_distribution<float> jitterDist(-jitterRange, +jitterRange);
-
-        // Первая волна — ровно в t=0.
-        float t = 0.0f;
-        while (t < durationSec)
-        {
-            Wave w;
-            w.sampleIndex = static_cast<int>(t * fs);
-            if (w.sampleIndex >= numSamples) break;
-
-            // Длительность волны — из диапазона.
-            const float durSec = p_.waveDurationMinS + uniform01(rng) *
-                (p_.waveDurationMaxS - p_.waveDurationMinS);
-            w.lengthSamples = static_cast<int>(durSec * fs);
-
-            // Обрезаем по концу буфера.
-            if (w.sampleIndex + w.lengthSamples > numSamples)
-            {
-                w.lengthSamples = numSamples - w.sampleIndex;
-            }
-            if (w.lengthSamples <= 0) break;
-
-            w.azimuthDeg = (uniform01(rng) < p_.waveSpatialFrac) ? azDist(rng) : -1.0f;
-            w.amplitude = p_.waveAmp * ampJitter(rng);
-
-            // --- θ-модуляция: азимут «плывёт» внутри волны ---
-            // Размах качания — 30..60 градусов, случайно на каждую волну.
-            w.azSweepDeg = 30.0f + uniform01(rng) * 30.0f;
-            // Частота качания — 0.1..0.25 Гц (период 4..10 секунд).
-            w.azSweepHz = 0.10f + uniform01(rng) * 0.15f;
-            // Начальная фаза качания — случайна.
-            w.azSweepPhase = phaseDist(rng);
-
-            waves.push_back(w);
-
-            // Следующая волна — через meanPeriod ± джиттер.
-            t += meanPeriod + jitterDist(rng);
-            if (t < 0.0f) t = 0.0f; // защита от ухода в минус
-        }
-        return waves;
-    }
-
-    // ============================================================
-    //  Модуляция — БЕЗ ИЗМЕНЕНИЙ (выключена).
-    // ============================================================
-    std::vector<float> OceanNoise::generateModulation(int numSamples,
-                                                      float /*fs*/,
-                                                      uint32_t /*seed*/)
-    {
-        return std::vector<float>(numSamples, 1.0f);
-    }
-
-    // ============================================================
-    //  addTo — БЕЗ ИЗМЕНЕНИЙ в логике, но вызываем новый renderWave.
-    // ============================================================
-    void OceanNoise::addTo(std::array<std::vector<float>, NUM_CHANNELS>& out,
-                           int numSamples,
-                           float fs,
-                           const UcaGeometry& uca,
-                           float soundSpeed)
-    {
-        // ---- 2. Всплески + эхо ----
-        std::vector<Spike> spikes = generateSpikes(numSamples, fs, p_.seed + 7u);
-
-        std::mt19937 rngRender(p_.seed + 21u);
-        std::mt19937 rngEcho(p_.seed + 99u);
-        std::uniform_real_distribution<float> echoDelayDist(p_.echoDelayMinMs, p_.echoDelayMaxMs);
-        std::uniform_real_distribution<float> echoGainDist(p_.echoGainMin, p_.echoGainMax);
-        std::uniform_real_distribution<float> echoAzSign(-1.0f, 1.0f);
-        std::uniform_real_distribution<float> echoAzMag(10.0f, p_.echoAzSpreadDeg);
-
-        for (const auto& s : spikes)
-        {
-            std::vector<float> mono(numSamples, 0.0f);
-            renderSpike(mono, numSamples, fs, s.sampleIndex, s, rngRender);
-
-            if (s.azimuthDeg >= 0.0f)
-            {
-                const auto dt = uca.arrivalOffsets(s.azimuthDeg, soundSpeed);
-                for (int ch = 0; ch < NUM_CHANNELS; ++ch)
-                {
-                    const float dS = dt[ch] * fs;
-                    for (int n = 0; n < numSamples; ++n)
-                    {
-                        const float src = static_cast<float>(n) - dS;
-                        if (src >= 0.0f && src < static_cast<float>(numSamples - 1))
-                        {
-                            const int i0 = static_cast<int>(src);
-                            const float fr = src - static_cast<float>(i0);
-                            out[ch][n] += mono[i0] + fr * (mono[i0 + 1] - mono[i0]);
-                        }
-                    }
-                }
-            }
-            else
-            {
-                const float perCh = 1.0f / NUM_CHANNELS;
-                for (int ch = 0; ch < NUM_CHANNELS; ++ch)
-                    for (int n = 0; n < numSamples; ++n) out[ch][n] += mono[n] * perCh;
-            }
-
-            if (p_.echoCount <= 0 || s.azimuthDeg < 0.0f) continue;
-            for (int e = 0; e < p_.echoCount; ++e)
-            {
-                const int delayS = static_cast<int>(echoDelayDist(rngEcho) * 0.001f * fs);
-                const int echoStart = s.sampleIndex + delayS;
-                if (echoStart >= numSamples) continue;
-
-                const float sign = (echoAzSign(rngEcho) >= 0.0f) ? 1.0f : -1.0f;
-                float echoAz = s.azimuthDeg + sign * echoAzMag(rngEcho);
-                while (echoAz < 0.0f) echoAz += 360.0f;
-                while (echoAz >= 360.0f) echoAz -= 360.0f;
-                const float echoGain = echoGainDist(rngEcho);
-
-                Spike echo = s;
-                echo.amplitude *= echoGain;
-
-                std::vector<float> echoMono(numSamples, 0.0f);
-                renderSpike(echoMono, numSamples, fs, echoStart, echo, rngRender);
-
-                const auto dt = uca.arrivalOffsets(echoAz, soundSpeed);
-                for (int ch = 0; ch < NUM_CHANNELS; ++ch)
-                {
-                    const float dch = dt[ch] * fs;
-                    for (int n = 0; n < numSamples; ++n)
-                    {
-                        const float src = static_cast<float>(n) - dch;
-                        if (src >= 0.0f && src < static_cast<float>(numSamples - 1))
-                        {
-                            const int i0 = static_cast<int>(src);
-                            const float fr = src - static_cast<float>(i0);
-                            out[ch][n] += echoMono[i0] + fr * (echoMono[i0 + 1] - echoMono[i0]);
-                        }
-                    }
-                }
-            }
-        }
-
-        // ---- 3. Волны ----
-        std::vector<Wave> waves = generateWaves(numSamples, fs, p_.seed + 31u);
-        std::mt19937 rngWave(p_.seed + 41u);
-
-        // Огибающую волн считаем в ОТДЕЛЬНОМ буфере, а не из out.
-        // Причина: в out уже могут быть спайки (блок 2) — они испортят
-        // огибающую, и модуляция фона будет работать неправильно.
-        std::vector<float> waveEnvelope(numSamples, 0.0f);
-
-        // Отдельный временный буфер для каждой волны.
-        std::array<std::vector<float>, NUM_CHANNELS> waveBuf;
-
-        for (const auto& w : waves)
-        {
-            // Обнуляем временный буфер.
-            for (int ch = 0; ch < NUM_CHANNELS; ++ch)
-                waveBuf[ch].assign(numSamples, 0.0f);
-
-            // Рисуем волну во временный буфер.
-            renderWave(waveBuf, numSamples, fs, w, p_, uca, soundSpeed, rngWave);
-
-            // Суммируем во временный буфер → в out.
-            // И параллельно накапливаем огибающую.
-            for (int n = 0; n < numSamples; ++n)
-            {
-                float s = 0.0f;
-                for (int ch = 0; ch < NUM_CHANNELS; ++ch)
-                {
-                    const float v = waveBuf[ch][n];
-                    out[ch][n] += v;
-                    s += v * v;
-                }
-                waveEnvelope[n] += std::sqrt(s / NUM_CHANNELS);
-            }
-        }
-
-        // ---- 3b. Фон, модулированный огибающей волн ----
-        // Сглаживаем огибающую, чтобы не было резких скачков.
-        // Однополюсный ФНЧ с медленной постоянной.
-        {
-            const float smoothCoef = 0.9995f;
-            float smoothState = 0.0f;
-            for (int n = 0; n < numSamples; ++n)
-            {
-                smoothState = smoothCoef * smoothState +
-                    (1.0f - smoothCoef) * waveEnvelope[n];
-                waveEnvelope[n] = smoothState;
-            }
-
-            // Нормируем огибающую в диапазон [0, 1].
-            float maxEnv = 0.0f;
-            for (int n = 0; n < numSamples; ++n)
-                if (waveEnvelope[n] > maxEnv) maxEnv = waveEnvelope[n];
-            if (maxEnv > 1e-6f)
-                for (int n = 0; n < numSamples; ++n)
-                    waveEnvelope[n] /= maxEnv;
-            else
-                std::fill(waveEnvelope.begin(), waveEnvelope.end(), 1.0f);
-
-            // Теперь фон: базовый уровень × (1 - modulation + modulation*env).
-            // modulation = 0 → фон ровный (множитель = 1).
-            // modulation = 1 → фон строго следует за огибающей.
-            const float m = std::clamp(p_.bgModulation, 0.0f, 1.0f);
-
-            for (int ch = 0; ch < NUM_CHANNELS; ++ch)
-            {
-                std::vector<float> bg;
-                generateBackgroundChannel(bg, numSamples, fs, p_.seed + 101u * (ch + 1));
-                for (int n = 0; n < numSamples; ++n)
-                {
-                    const float env = waveEnvelope[n];
-                    const float gain = (1.0f - m) + m * env;
-                    out[ch][n] += bg[n] * gain;
-                }
-            }
-        }
-
-        // ---- 4. Модуляция (выключена) ----
-        std::vector<float> mod = generateModulation(numSamples, fs, p_.seed + 13u);
-        for (int ch = 0; ch < NUM_CHANNELS; ++ch)
-            for (int n = 0; n < numSamples; ++n) out[ch][n] *= mod[n];
-
-        // ---- 5. Санитайзер: NaN и inf → 0 ----
-        for (int ch = 0; ch < NUM_CHANNELS; ++ch)
-        {
-            for (int n = 0; n < numSamples; ++n)
-            {
-                if (!std::isfinite(out[ch][n]))
-                {
-                    out[ch][n] = 0.0f;
-                }
-            }
-        }
-    }
-} // namespace hydro
-
-
-
-
-
-// files\deepfar\simulator\core\ocean_noise.h
-#pragma once
-#include "types.h"
-#include "uca_geometry.h"
-#include <array>
-#include <cstdint>
-#include <random>
-#include <vector>
-
-namespace hydro
-{
-    // ============================================================
-    //  OceanNoiseParams — параметры шума океана.
-    //
-    //  ЭТАП 1: всплески + эхо + волны. Фон (rumble/mid/hiss) выключен.
-    //  Модуляция выключена.
-    //
-    //  Три слоя:
-    //    1. Всплески (spikes) — капли, пузырьки, щелчки. Короткие.
-    //       Идят через propagation, с эхом.
-    //    2. Волны (waves) — протяжные низкочастотные накаты, 1–3 сек.
-    //       Каждая — со своим азимутом.
-    //    3. Фон — пока выключен.
-    // ============================================================
-
-    struct OceanNoiseParams
-    {
-        // --- Общий уровень ---
-        float level = 0.5f;
-
-        // Насколько фон модулируется волнами (0 = ровный, 1 = сильно дышит).
-        float bgModulation = 0.7f;
-
-        // --- Фон (выключен) ---
-        float rumbleWeight = 0.0f;
-        float midWeight = 0.0f;
-        float hissWeight = 0.0f;
-        float rumbleSlope = 0.97f;
-        float midSlope = 0.65f;
-        float hissSlope = 0.25f;
-
-        // ============================================================
-        //  СПАЙКИ (короткие всплески)
-        // ============================================================
-        float spikeRate = 3.0f;
-        float spikeAmp = 0.5f;
-        float spikeSpatialFrac = 0.9f;
-
-        // Тип 0 — «капля».
-        float dropTauMinMs = 8.0f;
-        float dropTauMaxMs = 20.0f;
-
-        // Тип 1 — «пузырёк».
-        float bubbleTauMinMs = 40.0f;
-        float bubbleTauMaxMs = 90.0f;
-        float bubbleFreqStartMin = 500.0f;
-        float bubbleFreqStartMax = 1200.0f;
-        float bubbleFreqEndMin = 150.0f;
-        float bubbleFreqEndMax = 350.0f;
-
-        // Тип 2 — «щелчок».
-        float clickTauMinMs = 4.0f;
-        float clickTauMaxMs = 10.0f;
-
-        // Эхо.
-        int echoCount = 2;
-        float echoDelayMinMs = 80.0f;
-        float echoDelayMaxMs = 350.0f;
-        float echoGainMin = 0.40f;
-        float echoGainMax = 0.75f;
-        float echoAzSpreadDeg = 55.0f;
-
-        // ============================================================
-        //  ВОЛНЫ (длительные низкочастотные накаты)
-        // ============================================================
-        float waveRate = 0.5f; // волн в секунду (1 волна раз в 2 сек)
-        float waveAmp = 0.35f; // амплитуда
-        float waveDurationMinS = 1.0f; // длительность огибающей, сек
-        float waveDurationMaxS = 3.0f;
-        float waveSpatialFrac = 0.9f; // доля волн с азимутом
-
-
-        // ============================================================
-        //  СЛОИ ВОЛНЫ (для renderWave версии 2).
-        //  4 полосовых слоя шума, у каждого своя огибающая.
-        // ============================================================
-
-        // Частоты среза слоёв, Гц.
-        float rumbleLow = 20.0f;
-        float rumbleHigh = 200.0f;
-        float bodyLow = 200.0f;
-        float bodyHigh = 2000.0f;
-        float foamLow = 2000.0f;
-        float foamHigh = 4000.0f;
-        float hissLow = 4000.0f;
-        float hissHigh = 4900.0f;
-
-        // Времена нарастания, сек.
-        float rumbleAttack = 0.06f;
-        float bodyAttack = 0.08f;
-        float foamAttack = 0.025f;
-        float hissAttack = 0.015f;
-
-        // Времена спада (1/e), сек. — длиннее, чтобы волны перекрывались.
-        float rumbleDecay = 2.5f;
-        float bodyDecay = 1.8f;
-        float foamDecay = 0.9f;
-        float hissDecay = 0.6f;
-
-        // Задержки старта слоёв относительно начала волны, сек.
-        float foamDelay = 0.07f;
-        float hissDelay = 0.12f;
-
-        // Веса слоёв в миксе (1.0 = основной уровень).
-        float rumbleMix = 0.9f;
-        float bodyMix = 1.0f;
-        float foamMix = 0.7f;
-        float hissMix = 0.6f;
-
-
-        // ============================================================
-        //  МОДУЛЯЦИЯ (выключена)
-        // ============================================================
-        float modulationDepth = 0.0f;
-        float modulationHz = 0.15f;
-
-        // --- Seed ---
-        uint32_t seed = 777;
-    };
-
-    // ============================================================
-
-    class OceanNoise
-    {
-    public:
-        struct Spike
-        {
-            int sampleIndex = 0;
-            float azimuthDeg = -1.0f;
-            int type = 0;
-            float amplitude = 0.5f;
-            float tauSec = 0.005f;
-            float f0 = 800.0f;
-            float f1 = 200.0f;
-            float phase = 0.0f;
-        };
-
-        struct Wave
-        {
-            int sampleIndex = 0; // начало
-            int lengthSamples = 0; // длина
-            float azimuthDeg = -1.0f;
-            float amplitude = 0.35f;
-
-            // --- θ-модуляция: азимут «плывёт» внутри волны ---
-            float azSweepDeg = 0.0f;   // амплитуда качания, градусы
-            float azSweepHz = 0.15f;   // частота качания, Гц
-            float azSweepPhase = 0.0f; // начальная фаза качания
-        };
-
-        explicit OceanNoise(const OceanNoiseParams& p = {});
-
-        void setParams(const OceanNoiseParams& p) { p_ = p; }
-        const OceanNoiseParams& params() const { return p_; }
-
-        void addTo(std::array<std::vector<float>, NUM_CHANNELS>& out,
-                   int numSamples,
-                   float fs,
-                   const UcaGeometry& uca,
-                   float soundSpeed);
-
-    private:
-        OceanNoiseParams p_;
-
-        void generateBackgroundChannel(std::vector<float>& outChannel,
-                                       int numSamples,
-                                       float fs,
-                                       uint32_t channelSeed);
-
-        std::vector<Spike> generateSpikes(int numSamples, float fs, uint32_t seed);
-        std::vector<Wave> generateWaves(int numSamples, float fs, uint32_t seed);
-
-        std::vector<float> generateModulation(int numSamples, float fs, uint32_t seed);
-
-        void renderWave(std::array<std::vector<float>, NUM_CHANNELS>& out,
-                        int numSamples,
-                        float fs,
-                        const OceanNoise::Wave& w,
-                        const OceanNoiseParams& p,
-                        const UcaGeometry& uca,
-                        float soundSpeed,
-                        std::mt19937& rng);
-
-        void renderSpike(std::vector<float>& buffer,
-                         int numSamples,
-                         float fs,
-                         int startSample,
-                         const OceanNoise::Spike& s,
-                         std::mt19937& rng);
-    };
-} // namespace hydro
-
-
-
-
-
-// files\deepfar\simulator\core\propagation.cpp
-#include "propagation.h"
-#include "math_constants.h"
-#include <cmath>
-#include <random>
-
-namespace hydro
-{
-    // Линейная интерполяция: значение сигнала в точке t (дробный индекс).
-    // idx может быть отрицательным или >= numSamples — возвращаем 0.
-    static inline float sampleLinear(const std::vector<float>& x,
-                                     float idx,
-                                     int numSamples)
-    {
-        if (idx < 0.0f || idx >= static_cast<float>(numSamples - 1))
-        {
-            // За границей — нули (сигнал вне окна)
-            return 0.0f;
-        }
-        const int i0 = static_cast<int>(idx);
-        const float frac = idx - static_cast<float>(i0);
-        const float s0 = x[i0];
-        const float s1 = x[i0 + 1];
-        return s0 + frac * (s1 - s0);
-    }
-
-    void Propagation::propagate(const std::vector<float>& monoSource,
-                                int numSamples,
-                                float fs,
-                                const UcaGeometry& uca,
-                                std::array<std::vector<float>, NUM_CHANNELS>& out)
-    {
-        const int N = uca.numElements();
-        if (N != NUM_CHANNELS)
-        {
-            // На всякий случай — наша UCA должна быть 8-элементной
-            // (в будущем можно будет обобщить).
-            return;
-        }
-
-        // 0. Омни-источник (океан, AZIMUTH_OMNI): без задержек,
-        //    поровну на все каналы, с сохранением RMS.
-        if (p_.azimuthDeg == AZIMUTH_OMNI)
-        {
-            const float perCh = 1.0f / std::sqrt(static_cast<float>(N));
-
-            // Уровень шума приёмника — как в обычной ветке.
-            float rmsSignal = 0.0f;
-            for (int i = 0; i < numSamples; ++i)
-            {
-                rmsSignal += monoSource[i] * monoSource[i];
-            }
-            rmsSignal = std::sqrt(rmsSignal / std::max(1, numSamples));
-
-            float noiseRms = 0.0f;
-            if (p_.receiverSnrDb <= 100.0f)
-            {
-                noiseRms = rmsSignal * std::pow(10.0f, -p_.receiverSnrDb / 20.0f);
-            }
-
-            std::mt19937 rng(p_.noiseSeed);
-            std::normal_distribution<float> gauss(0.0f, 1.0f);
-
-            for (int ch = 0; ch < N; ++ch)
-            {
-                out[ch].assign(numSamples, 0.0f);
-                for (int n = 0; n < numSamples; ++n)
-                {
-                    const float noise = gauss(rng) * noiseRms;
-                    out[ch][n] = monoSource[n] * perCh + noise;
-                }
-            }
-            return;
-        }
-
-        // 1. Задержки (генерационное соглашение — arrivalOffsets).
-        const auto dt = uca.arrivalOffsets(p_.azimuthDeg, p_.soundSpeed);
-
-        // 2. Уровень шума приёмника (относительно RMS сигнала).
-        float rmsSignal = 0.0f;
-        for (int i = 0; i < numSamples; ++i)
-        {
-            rmsSignal += monoSource[i] * monoSource[i];
-        }
-        rmsSignal = std::sqrt(rmsSignal / std::max(1, numSamples));
-
-        float noiseRms = 0.0f;
-        if (p_.receiverSnrDb > 100.0f)
-        {
-            noiseRms = 0.0f;
-        }
-        else
-        {
-            noiseRms = rmsSignal * std::pow(10.0f, -p_.receiverSnrDb / 20.0f);
-        }
-
-        // 3. Раскладка по каналам.
-        std::mt19937 rng(p_.noiseSeed);
-        std::normal_distribution<float> gauss(0.0f, 1.0f);
-
-        for (int ch = 0; ch < N; ++ch)
-        {
-            out[ch].assign(numSamples, 0.0f);
-
-            // Задержка в отсчётах: dt[ch] секунд → dt[ch]*fs отсчётов.
-            const float delaySamples = dt[ch] * fs;
-
-            for (int n = 0; n < numSamples; ++n)
-            {
-                // s_i(t_n) = s_source(t_n - dt_i)
-                //           = monoSource[n - delaySamples]
-                const float srcIdx = static_cast<float>(n) - delaySamples;
-                const float s = sampleLinear(monoSource, srcIdx, numSamples);
-
-                // Шум приёмника (независимый на каждом канале)
-                const float noise = gauss(rng) * noiseRms;
-
-                out[ch][n] = s + noise;
-            }
-        }
-    }
-} // namespace hydro
-
-
-
-
-
-// files\deepfar\simulator\core\propagation.h
-#pragma once
-#include "types.h"
-#include "uca_geometry.h"
-#include <vector>
-#include <array>
-
-namespace hydro {
-
-    // ============================================================
-    //  Модель распространения: раскладывает МОНО-сигнал источника
-    //  на 8 каналов UCA с учётом задержек и добавляет шум приёмника.
-    //
-    //  Использует arrivalOffsets() из UcaGeometry, то есть
-    //  ГЕНЕРАЦИОННОЕ соглашение о знаке:
-    //    dt_i = -R*cos(theta - phi_i)/c
-    //  Сигнал на i-м элементе: s_i(t) = s_source(t - dt_i)
-    //
-    //  Дробные задержки — линейная интерполяция.
-    //
-    //  Шум приёмника — гауссов белый, независимый на каждом канале.
-    // ============================================================
-
-    class Propagation {
-    public:
-        // Параметры распространения.
-        struct Params {
-            float azimuthDeg    = 0.0f;      // азимут источника, градусы
-            float soundSpeed    = 1500.0f;   // м/с (вода)
-            float receiverSnrDb = -40.0f;    // SNR приёмника относительно сигнала
-            uint32_t noiseSeed  = 42;        // seed для генератора шума
-        };
-
-        Propagation() = default;
-        explicit Propagation(const Params& p) : p_(p) {}
-
-        void setParams(const Params& p) { p_ = p; }
-        const Params& params() const { return p_; }
-
-        // Раскладывает моно-сигнал на 8 каналов.
-        //   monoSource — входной моно-сигнал
-        //   numSamples — число отсчётов
-        //   fs         — частота дискретизации
-        //   uca        — геометрия решётки
-        //   out        — [NUM_CHANNELS][numSamples] выходной 8-канальный сигнал
-        void propagate(const std::vector<float>& monoSource,
-                       int numSamples,
-                       float fs,
-                       const UcaGeometry& uca,
-                       std::array<std::vector<float>, NUM_CHANNELS>& out);
-
-    private:
-        Params p_;
-    };
-
-} // namespace hydro
-
-
-
-
-// files\deepfar\simulator\core\scene.cpp
-#include "scene.h"
-#include <stdexcept>
-#include <random>
-#include <cmath>
-
-namespace hydro
-{
-    void Scene::addSource(std::unique_ptr<SourceModel> src)
-    {
-        sources_.push_back(std::move(src));
-    }
-
-    void Scene::clearSources()
-    {
-        sources_.clear();
-    }
-
-    void Scene::generate(std::array<std::vector<float>, NUM_CHANNELS>& out,
-                         int numSamples,
-                         float fs,
-                         const UcaGeometry& uca)
-    {
-        // Проверка: минимум одна компонента.
-        if (!hasAnyComponent())
-        {
-            throw std::runtime_error("Scene::generate: no components enabled");
-        }
-
-        // 1. Обнулить выход.

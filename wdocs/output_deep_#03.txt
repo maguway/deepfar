@@ -1,3 +1,926 @@
+                                  ? "НОВЫЙ loss совпадает с исправленным старым (значения и градиенты)."
+                                  : "ВНИМАНИЕ: расхождение! Проверьте реализацию.")
+        << "\n";
+    if (std::fabs(vBug - vFix) > 1e-4f)
+        std::cout << "    -> старый loss с багом отличается: нормировка считалась не по файлам.\n";
+    std::cout << "\n";
+
+    // --- Время ---
+    auto lgT = torch::randn({B, MAX_OBJECTS_PER_FILE, NUM_CLASSES},
+                            optsF.requires_grad(true));
+    auto azT = torch::randn({B, MAX_OBJECTS_PER_FILE, 2}, optsF.requires_grad(true));
+
+    LossBenchResult r;
+    r.oldMs = benchLoss(
+        [](const torch::Tensor& a, const torch::Tensor& b, const std::vector<ObjList>& o)
+        {
+            return hungarianLossLegacy(a, b, o, false);
+        },
+        lgT, azT, sets, 20);
+    r.newMs = benchLoss(
+        [](const torch::Tensor& a, const torch::Tensor& b, const std::vector<ObjList>& o)
+        {
+            return hungarianLossBatch(a, b, o);
+        },
+        lgT, azT, sets, 20);
+
+    std::cout << std::fixed << std::setprecision(2);
+    std::cout << "  loss forward+backward, мс на батч (B=" << B << "):\n";
+    std::cout << "    СТАРЫЙ: " << std::setw(8) << r.oldMs << " ms\n";
+    std::cout << "    НОВЫЙ : " << std::setw(8) << r.newMs << " ms   (в "
+        << std::setprecision(1) << (r.oldMs / std::max(1e-9, r.newMs)) << " раз быстрее)\n";
+    return r;
+}
+
+// ------------------------------------------------------------
+//  [3] Сквозные проходы по реальному датасету.
+// ------------------------------------------------------------
+static double benchLoaderOnly(const std::vector<TrainEntry>& entries,
+                              const std::vector<size_t>& order,
+                              int bs, int nBatches)
+{
+    auto t0 = Clock::now();
+    for (int bi = 0; bi < nBatches; ++bi)
+    {
+        std::vector<torch::Tensor> specs;
+        for (int k = 0; k < bs; ++k)
+            specs.push_back(loadWav8Ch("dataset/" + entries[order[bi * bs + k]].file));
+        auto audio = torch::stack(specs);
+        (void)audio;
+    }
+    return msSince(t0) / nBatches;
+}
+
+static double runPipelineOld(const std::vector<TrainEntry>& entries,
+                             const std::vector<size_t>& order,
+                             torch::Device dev, int bs, int nBatches)
+{
+    auto model = std::make_shared<ClassifierNet>();
+    model->to(dev);
+    model->train();
+    torch::optim::Adam opt(model->parameters(), torch::optim::AdamOptions(1e-3));
+
+    float sink = 0.0f;
+    syncGpu();
+    auto t0 = Clock::now();
+    for (int bi = 0; bi < nBatches; ++bi)
+    {
+        // Чтение файлов в основном потоке — GPU в это время простаивает.
+        std::vector<torch::Tensor> specs;
+        std::vector<ObjList> objs;
+        for (int k = 0; k < bs; ++k)
+        {
+            const auto& te = entries[order[bi * bs + k]];
+            specs.push_back(loadWav8Ch("dataset/" + te.file));
+            objs.push_back(te.objects);
+        }
+        auto audio = torch::stack(specs).to(dev);
+        auto inputs = computeSpectrogram(audio);
+
+        opt.zero_grad();
+        auto out = model->forward(inputs);
+        auto loss = hungarianLossLegacy(out.classLogits, out.azimuthSinCos, objs, false);
+        loss.backward();
+        opt.step();
+        sink += loss.item<float>(); // sync на каждом батче, как было
+    }
+    syncGpu();
+    (void)sink;
+    return msSince(t0) / nBatches;
+}
+
+static double runPipelineNew(const std::vector<TrainEntry>& entries,
+                             const std::vector<size_t>& order,
+                             torch::Device dev, int bs, int nBatches)
+{
+    auto model = std::make_shared<ClassifierNet>();
+    model->to(dev);
+    model->train();
+    torch::optim::Adam opt(model->parameters(), torch::optim::AdamOptions(1e-3));
+
+    std::vector<size_t> sub(order.begin(), order.begin() + static_cast<size_t>(nBatches) * bs);
+    torch::Tensor runLoss = torch::zeros({}, dev);
+
+    syncGpu();
+    auto t0 = Clock::now();
+    {
+        BatchPrefetcher pf(entries, sub, bs, dev.is_cuda());
+        Batch batch;
+        while (pf.next(batch))
+        {
+            auto audio = batch.audio.to(dev, /*non_blocking=*/true);
+            auto inputs = computeSpectrogram(audio);
+
+            opt.zero_grad();
+            auto out = model->forward(inputs);
+            auto loss = hungarianLossBatch(out.classLogits, out.azimuthSinCos, batch.objs);
+            loss.backward();
+            opt.step();
+            runLoss += loss.detach();
+        }
+    }
+    syncGpu();
+    (void)runLoss.item<float>();
+    return msSince(t0) / nBatches;
+}
+
+static void chdirToProjectRoot(const char* argv0)
+{
+    try
+    {
+        const fs::path exeDir = fs::absolute(argv0).parent_path();
+        const fs::path root2 = exeDir / ".." / "..";
+        const fs::path root3 = exeDir / ".." / ".." / "..";
+        if (fs::exists(root2 / "dataset") && fs::exists(root2 / "CMakeLists.txt"))
+            fs::current_path(fs::weakly_canonical(root2));
+        else if (fs::exists(root3 / "dataset") && fs::exists(root3 / "CMakeLists.txt"))
+            fs::current_path(fs::weakly_canonical(root3));
+    }
+    catch (...)
+    {
+    }
+}
+
+int main(int argc, char** argv)
+{
+    SetConsoleOutputCP(CP_UTF8);
+
+    int bs = 8;
+    if (argc >= 2) bs = std::max(1, std::atoi(argv[1]));
+    chdirToProjectRoot(argc > 0 ? argv[0] : "");
+
+    std::cout << "=== deepfar: тест GPU и сравнение СТАРОГО/НОВОГО обучения ===\n";
+    std::cout << "CWD: " << fs::current_path().string() << "\n";
+    std::cout << "batch_size = " << bs << "\n\n";
+
+    // ---------------- [0] Окружение ----------------
+    std::cout << "[0] Окружение\n";
+    const bool cuda = torch::cuda::is_available();
+    std::cout << "  torch::cuda::is_available(): " << (cuda ? "YES" : "NO") << "\n";
+    if (!cuda)
+    {
+        std::cout << "\n  GPU НЕ ИСПОЛЬЗУЕТСЯ — это и есть причина. Проверьте:\n"
+            "   1) CMake выбрал libtorch_cpu (устаревший кэш: LIBTORCH_ROOT задан с CACHE).\n"
+            "      Сделайте Reset Cache and Reload; в логе должно быть\n"
+            "      'Using CUDA build of LibTorch'.\n"
+            "   2) MSVC выкинул torch_cuda.dll при линковке. Добавьте к exe:\n"
+            "      target_link_options(<tgt> PRIVATE \"/INCLUDE:?warp_size@cuda@at@@YAHXZ\")\n"
+            "   3) Драйвер NVIDIA / версия CUDA не подходит под libtorch_cu*.\n";
+        return 1;
+    }
+
+    std::cout << "  устройств: " << torch::cuda::device_count()
+        << ",  cuDNN: " << (torch::cuda::cudnn_is_available() ? "YES" : "NO (свёртки будут медленными!)")
+        << "\n\n";
+
+    at::globalContext().setBenchmarkCuDNN(true); // как в train.cpp
+    torch::Device dev(torch::kCUDA);
+
+    // ---------------- [1] Чистый шаг GPU ----------------
+    std::cout << "[1] Чистое время GPU на шаг (синтетические данные, без диска и loss)\n";
+    const double gpuStepMs = benchGpuCompute(dev, bs);
+    std::cout << "\n";
+
+    // ---------------- [2] Loss ----------------
+    std::cout << "[2] Loss: старый против нового\n";
+    const LossBenchResult lossRes = benchLossSection(dev, bs);
+    std::cout << "\n";
+
+    // ---------------- [3] Сквозной прогон ----------------
+    std::cout << "[3] Сквозной прогон по реальному датасету\n";
+    double oldMs = 0.0, newMs = 0.0, loadMs = 0.0;
+    bool haveE2E = false;
+    try
+    {
+        auto entries = loadTrainEntries("dataset/labels.json");
+        const int nBatches = static_cast<int>(
+            std::min<size_t>(20, entries.size() / static_cast<size_t>(bs)));
+        if (nBatches < 4)
+        {
+            std::cout << "  слишком мало файлов в dataset/labels.json — пропускаю.\n\n";
+        }
+        else
+        {
+            std::vector<size_t> order(entries.size());
+            std::iota(order.begin(), order.end(), size_t{0});
+            std::mt19937 g(1);
+            std::shuffle(order.begin(), order.end(), g);
+
+            // Прогреваем кэш ОС: оба варианта читают файлы из памяти,
+            // поэтому сравнение честное (в обучении со 2-й эпохи так и есть).
+            const size_t need = static_cast<size_t>(nBatches) * bs;
+            for (size_t i = 0; i < need; ++i)
+                (void)loadWav8Ch("dataset/" + entries[order[i]].file);
+
+            std::cout << "  батчей в замере: " << nBatches << " (по " << bs << " файлов)\n";
+
+            loadMs = benchLoaderOnly(entries, order, bs, nBatches);
+
+            // Прогрев (cuDNN, аллокатор), потом замер.
+            (void)runPipelineOld(entries, order, dev, bs, 3);
+            oldMs = runPipelineOld(entries, order, dev, bs, nBatches);
+            (void)runPipelineNew(entries, order, dev, bs, 3);
+            newMs = runPipelineNew(entries, order, dev, bs, nBatches);
+            haveE2E = true;
+
+            std::cout << std::fixed << std::setprecision(1);
+            std::cout << "  чтение одного батча с диска (синхронно): " << std::setw(8) << loadMs << " ms\n";
+            std::cout << "  СТАРЫЙ пайплайн, мс на батч:              " << std::setw(8) << oldMs << " ms\n";
+            std::cout << "  НОВЫЙ пайплайн, мс на батч:               " << std::setw(8) << newMs << " ms"
+                << "   (в " << (oldMs / std::max(1e-9, newMs)) << " раз быстрее)\n\n";
+        }
+    }
+    catch (const std::exception& e)
+    {
+        std::cout << "  пропущено: " << e.what() << "\n\n";
+    }
+
+    // ---------------- Итог ----------------
+    std::cout << "=== ИТОГ ===\n";
+    std::cout << std::fixed << std::setprecision(1);
+    std::cout << "  чистый шаг GPU:            " << gpuStepMs << " ms\n";
+    std::cout << "  loss старый -> новый:      " << lossRes.oldMs << " -> " << lossRes.newMs << " ms\n";
+    if (haveE2E)
+    {
+        const double busyOld = std::min(100.0, 100.0 * gpuStepMs / std::max(1e-9, oldMs));
+        const double busyNew = std::min(100.0, 100.0 * gpuStepMs / std::max(1e-9, newMs));
+        std::cout << "  батч старый -> новый:      " << oldMs << " -> " << newMs << " ms\n";
+        std::cout << "  загрузка GPU (оценка):     СТАРЫЙ ~" << busyOld << "%   НОВЫЙ ~" << busyNew << "%\n";
+        std::cout << "\n  Как читать: загрузка GPU = (чистый шаг GPU) / (время батча).\n"
+            "  Если у СТАРОГО она низкая, GPU большую часть времени ждал CPU:\n"
+            "  чтение файлов и сотни мелких операций loss. Если у НОВОГО выросла —\n"
+            "  причина была именно в этом. Сверьте с nvidia-smi во время train.exe.\n";
+        if (busyNew < 60.0)
+            std::cout << "\n  Загрузка НОВОГО всё ещё ниже 60%: посмотрите, что больше —\n"
+                "  'чтение батча' (диск/CPU) или 'loss' (Hungarian на CPU). Можно поднять batch_size.\n";
+    }
+    return 0;
+}
+
+
+
+
+
+// files\deepfar\model\src\train.cpp
+#define NOMINMAX
+#include "train_utils.h" // loadTrainEntries, hungarianLossBatch, BatchPrefetcher
+#include "features.h"
+#include "net.h"
+#include "hungarian.h"
+
+#include <iostream>
+#include <iomanip>
+#include <windows.h>
+#include <algorithm>
+#include <random>
+#include <cmath>
+#include <filesystem>
+#include <chrono>
+#include <cstdio>
+#include <memory>
+#include <vector>
+
+using namespace deepfar;
+
+// ============================================================
+//  Валидация: ОДИН проход по файлам — loss + recall + MAE +
+//  confident heads. (Раньше файлы читались и считались дважды.)
+// ============================================================
+struct ValStats
+{
+    int trueObjs = 0;
+    int matched = 0;
+    double maeDeg = 0.0;
+    int confidentHeads = 0;
+};
+
+static float runValidation(
+    const std::shared_ptr<ClassifierNet>& model,
+    const std::vector<TrainEntry>& entries,
+    const std::vector<size_t>& valIdx,
+    torch::Device device,
+    int batch_size,
+    ValStats& st)
+{
+    torch::NoGradGuard no_grad;
+    model->eval();
+
+    st = ValStats{};
+    double sumErr = 0.0;
+    int nErr = 0;
+    float lossSum = 0.0f;
+    int nBatches = 0;
+
+    BatchPrefetcher pf(entries, valIdx, batch_size, device.is_cuda());
+    Batch batch;
+    while (pf.next(batch))
+    {
+        auto audio = batch.audio.to(device, /*non_blocking=*/true);
+        auto inputs = computeSpectrogram(audio);
+        auto out = model->forward(inputs);
+
+        auto loss = hungarianLossBatch(out.classLogits, out.azimuthSinCos, batch.objs);
+        lossSum += loss.item<float>();
+        ++nBatches;
+
+        const auto& objs = batch.objs;
+        const int B = static_cast<int>(objs.size());
+
+        auto clsProb = torch::sigmoid(out.classLogits).detach().cpu().contiguous();
+        auto az = out.azimuthSinCos.detach().cpu().contiguous();
+        const float* cp = clsProb.data_ptr<float>(); // [B,10,6]
+        const float* ap = az.data_ptr<float>(); // [B,10,2]
+
+        for (int b = 0; b < B; ++b)
+        {
+            st.trueObjs += static_cast<int>(objs[b].size());
+
+            for (int h = 0; h < MAX_OBJECTS_PER_FILE; ++h)
+            {
+                float mp = -1.0f;
+                for (int c = 0; c < NUM_CLASSES; ++c)
+                    mp = std::max(mp, cp[(b * MAX_OBJECTS_PER_FILE + h) * NUM_CLASSES + c]);
+                if (mp > 0.5f) ++st.confidentHeads;
+            }
+
+            const int K = static_cast<int>(objs[b].size());
+            if (K == 0) continue;
+
+            std::vector<std::vector<double>> cm(
+                MAX_OBJECTS_PER_FILE, std::vector<double>(K, 0.0));
+            for (int h = 0; h < MAX_OBJECTS_PER_FILE; ++h)
+                for (int j = 0; j < K; ++j)
+                {
+                    double bce = 0.0;
+                    for (int c = 0; c < NUM_CLASSES; ++c)
+                    {
+                        const double p = cp[(b * MAX_OBJECTS_PER_FILE + h) * NUM_CLASSES + c];
+                        const double t = (objs[b][j].first == c) ? 1.0 : 0.0;
+                        const double eps = 1e-7;
+                        bce += -(t * std::log(p + eps) + (1.0 - t) * std::log(1.0 - p + eps));
+                    }
+                    bce /= NUM_CLASSES;
+
+                    float s, c;
+                    azToSinCos(objs[b][j].second, s, c);
+                    const double ps = ap[(b * MAX_OBJECTS_PER_FILE + h) * 2 + 0];
+                    const double pc = ap[(b * MAX_OBJECTS_PER_FILE + h) * 2 + 1];
+                    const double cs = (1.0 - (ps * s + pc * c)) * 0.5;
+                    cm[h][j] = bce + cs;
+                }
+            auto as = hungarianAssign(cm);
+            for (int j = 0; j < K; ++j)
+            {
+                const int h = (j < static_cast<int>(as.size())) ? as[j] : -1;
+                if (h < 0) continue;
+                // Засчитываем объект, только если назначенная голова уверена (p > 0.5)
+                // и угадала класс. Раньше «Recall» всегда был 100%: венгерский алгоритм
+                // назначает голову каждому объекту независимо от качества предсказания.
+                const float* hp = cp + (b * MAX_OBJECTS_PER_FILE + h) * NUM_CLASSES;
+                int bestC = 0;
+                for (int c = 1; c < NUM_CLASSES; ++c)
+                    if (hp[c] > hp[bestC]) bestC = c;
+                if (bestC != objs[b][j].first || hp[bestC] <= 0.5f) continue;
+                ++st.matched;
+                const float s = ap[(b * MAX_OBJECTS_PER_FILE + h) * 2 + 0];
+                const float c = ap[(b * MAX_OBJECTS_PER_FILE + h) * 2 + 1];
+                float pa = std::atan2(s, c) * 180.0f / 3.14159265358979323846f;
+                if (pa < 0.0f) pa += 360.0f;
+                double e = std::fabs(pa - objs[b][j].second);
+                while (e > 360.0) e -= 360.0;
+                if (e > 180.0) e = 360.0 - e;
+                sumErr += e;
+                ++nErr;
+            }
+        }
+    }
+    if (nErr > 0) st.maeDeg = sumErr / nErr;
+    return lossSum / static_cast<float>(std::max(1, nBatches));
+}
+
+static int runTraining()
+{
+    SetConsoleOutputCP(CP_UTF8);
+
+    torch::Device device(torch::kCPU);
+    if (torch::cuda::is_available())
+    {
+        device = torch::Device(torch::kCUDA);
+        std::cout << "CUDA is available! Training on GPU.\n";
+        std::cout << "CUDA devices: " << torch::cuda::device_count()
+            << ", cuDNN: " << (torch::cuda::cudnn_is_available() ? "yes" : "NO (convs will be slow!)")
+            << "\n";
+        // Формы входа фиксированы -> cuDNN может подобрать самый быстрый алгоритм.
+        at::globalContext().setBenchmarkCuDNN(true);
+    }
+    else
+    {
+        std::cout << "Training on CPU. (CUDA NOT available: проверьте сборку LibTorch и CMake-кэш)\n";
+    }
+
+    auto entries = loadTrainEntries("dataset/labels.json");
+    std::cout << "Loaded " << entries.size() << " entries\n";
+
+    // Сплит тот же, что в eval (по хешу filepath).
+    std::vector<size_t> trainIdx, valIdx;
+    trainIdx.reserve(entries.size() * 8 / 10);
+    valIdx.reserve(entries.size() * 2 / 10);
+    for (size_t i = 0; i < entries.size(); ++i)
+    {
+        const size_t h = std::hash<std::string>{}(entries[i].file);
+        if ((h % 10) < 8) trainIdx.push_back(i);
+        else valIdx.push_back(i);
+    }
+    std::cout << "Train: " << trainIdx.size()
+        << ", Val: " << valIdx.size() << "\n";
+
+    auto model = std::make_shared<ClassifierNet>();
+    model->to(device);
+
+    torch::optim::Adam optimizer(model->parameters(),
+                                 torch::optim::AdamOptions(1e-3));
+    auto scheduler = torch::optim::StepLR(optimizer, 10, 0.5);
+
+    const int epochs = 30;
+    const int batch_size = 8; // при запасе видеопамяти можно поднять до 16/32
+    float best_val_loss = 1e18f;
+
+    std::cout << "Starting training for " << epochs << " epochs...\n\n";
+
+    for (int epoch = 1; epoch <= epochs; ++epoch)
+    {
+        const auto tEpoch0 = std::chrono::steady_clock::now();
+
+        model->train();
+        torch::Tensor runLoss = torch::zeros({}, device); // копим на GPU, без sync
+        int n_batches = 0;
+        const int totalBatches = static_cast<int>(
+            (trainIdx.size() + static_cast<size_t>(batch_size) - 1) / static_cast<size_t>(batch_size));
+        auto lastPrint = std::chrono::steady_clock::now();
+        std::cout << "Epoch " << epoch << "/" << epochs << ": "
+            << totalBatches << " батчей по " << batch_size << " файлов" << std::endl;
+
+        std::vector<size_t> shuffled = trainIdx;
+        std::mt19937 g(epoch);
+        std::shuffle(shuffled.begin(), shuffled.end(), g);
+
+        {
+            BatchPrefetcher pf(entries, shuffled, batch_size, device.is_cuda());
+            Batch batch;
+            while (pf.next(batch))
+            {
+                auto audio = batch.audio.to(device, /*non_blocking=*/true);
+                auto inputs = computeSpectrogram(audio);
+
+                optimizer.zero_grad();
+                auto out = model->forward(inputs);
+                auto loss = hungarianLossBatch(
+                    out.classLogits, out.azimuthSinCos, batch.objs);
+
+                loss.backward();
+                optimizer.step();
+
+                runLoss += loss.detach();
+                ++n_batches;
+
+                // Прогресс: после 1-го батча, затем не реже раза в 10 с,
+                // и на последнем батче. item() (sync с GPU) — только здесь.
+                const auto now = std::chrono::steady_clock::now();
+                const double sinceLast =
+                    std::chrono::duration<double>(now - lastPrint).count();
+                if (n_batches == 1 || n_batches == totalBatches || sinceLast >= 10.0)
+                {
+                    lastPrint = now;
+                    const double elapsed =
+                        std::chrono::duration<double>(now - tEpoch0).count();
+                    const double perBatch = elapsed / n_batches;
+                    const double eta = perBatch * (totalBatches - n_batches);
+                    const float avgSoFar = runLoss.item<float>() / static_cast<float>(n_batches);
+                    char buf[256];
+                    std::snprintf(buf, sizeof(buf),
+                                  "  батч %d/%d | loss %.4f (средн. %.4f) | %.1f с/батч | "
+                                  "прошло %.0f с | до конца эпохи ~%.0f с",
+                                  n_batches, totalBatches, loss.item<float>(), avgSoFar,
+                                  perBatch, elapsed, eta);
+                    std::cout << buf << std::endl;
+                }
+            }
+        }
+
+        const float avg_train = runLoss.item<float>() / std::max(1, n_batches);
+
+        std::cout << "  validation: " << valIdx.size() << " файлов..." << std::endl;
+        ValStats vs;
+        const float avg_val = runValidation(model, entries, valIdx, device, batch_size, vs);
+
+        const double recall = (vs.trueObjs > 0)
+                                  ? 100.0 * vs.matched / vs.trueObjs
+                                  : 0.0;
+        const double avgConf = valIdx.empty()
+                                   ? 0.0
+                                   : double(vs.confidentHeads) / valIdx.size();
+
+        scheduler.step();
+
+        const double secs = std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - tEpoch0).count();
+
+        std::cout.unsetf(std::ios::floatfield);
+        std::cout << std::setprecision(6);
+        std::cout << "Epoch [" << epoch << "/" << epochs << "] "
+            << "Train Loss: " << avg_train << " | "
+            << "Val Loss: " << avg_val << " | "
+            << "Recall: " << std::fixed << std::setprecision(1) << recall
+            << "% | AzMAE: " << std::fixed << std::setprecision(1)
+            << vs.maeDeg << " deg | ConfHeads/file: "
+            << std::fixed << std::setprecision(2) << avgConf
+            << " | " << std::setprecision(1) << secs << " s"
+            << " | осталось ~" << std::setprecision(0)
+            << secs * (epochs - epoch) / 60.0 << " мин";
+
+        if (avg_val < best_val_loss)
+        {
+            best_val_loss = avg_val;
+            torch::save(model, "deepfar_model.pt");
+            std::cout << "  [*] Saved best model";
+        }
+        std::cout << "\n";
+    }
+
+    std::cout << "\nTraining complete! Best Val Loss: " << best_val_loss << "\n";
+    std::cout << "Model saved to: deepfar_model.pt\n";
+    return 0;
+}
+
+// ============================================================
+//  Диагностика:  train.exe --probe [B]
+//  Прогоняет ОДИН маленький батч (B файлов, по умолчанию 1) по этапам
+//  и печатает время каждого. Название этапа печатается ДО его запуска
+//  (с flush) — если процесс встанет, будет видно, на каком этапе.
+// ============================================================
+static int runProbe(int B)
+{
+    using Clock = std::chrono::steady_clock;
+    SetConsoleOutputCP(CP_UTF8);
+    g_lossDebug = true; // внутренние шаги loss будут печататься
+
+    auto ms = [](Clock::time_point t0)
+    {
+        return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    };
+
+    std::cout << "=== PROBE: один батч из " << B << " файл(ов), по этапам ===\n";
+    std::cout << at::get_parallel_info() << std::endl; // потоки, OpenMP, MKL, MKLDNN
+
+    torch::Device device(torch::kCPU);
+    if (torch::cuda::is_available()) device = torch::Device(torch::kCUDA);
+    std::cout << "device: " << (device.is_cuda() ? "CUDA" : "CPU") << std::endl;
+    auto sync = [&]() { if (device.is_cuda()) torch::cuda::synchronize(); };
+
+    auto entries = loadTrainEntries("dataset/labels.json");
+    if (static_cast<int>(entries.size()) < B)
+    {
+        std::cout << "в датасете меньше " << B << " файлов\n";
+        return 1;
+    }
+
+    auto model = std::make_shared<ClassifierNet>();
+    model->to(device);
+    model->train();
+
+    std::cout << "[1] загрузка WAV..." << std::endl;
+    auto t0 = Clock::now();
+    std::vector<torch::Tensor> wavs;
+    std::vector<ObjList> objs;
+    for (int k = 0; k < B; ++k)
+    {
+        wavs.push_back(loadWav8Ch("dataset/" + entries[k].file));
+        objs.push_back(entries[k].objects);
+    }
+    auto audio = torch::stack(wavs).to(device);
+    sync();
+    std::cout << "    готово: " << ms(t0) << " ms, форма " << audio.sizes() << std::endl;
+
+    std::cout << "[2] спектрограмма..." << std::endl;
+    t0 = Clock::now();
+    auto inputs = computeSpectrogram(audio);
+    sync();
+    std::cout << "    готово: " << ms(t0) << " ms, форма " << inputs.sizes() << std::endl;
+
+    std::cout << "[3] forward..." << std::endl;
+    t0 = Clock::now();
+    auto out = model->forward(inputs);
+    sync();
+    std::cout << "    готово: " << ms(t0) << " ms" << std::endl;
+
+    std::cout << "    объектов в файле(ах): ";
+    for (const auto& o : objs) std::cout << o.size() << " ";
+    std::cout << "| выходы сети конечные: классы "
+        << (torch::isfinite(out.classLogits).all().item<bool>() ? "да" : "НЕТ (NaN/Inf!)")
+        << ", азимут "
+        << (torch::isfinite(out.azimuthSinCos).all().item<bool>() ? "да" : "НЕТ (NaN/Inf!)")
+        << std::endl;
+
+    std::cout << "[4] loss..." << std::endl;
+    t0 = Clock::now();
+    auto loss = hungarianLossBatch(out.classLogits, out.azimuthSinCos, objs);
+    sync();
+    std::cout << "    готово: " << ms(t0) << " ms, loss = " << loss.item<float>() << std::endl;
+
+    std::cout << "[5] backward..." << std::endl;
+    t0 = Clock::now();
+    loss.backward();
+    sync();
+    std::cout << "    готово: " << ms(t0) << " ms" << std::endl;
+
+    std::cout << "=== PROBE завершён без зависаний ===" << std::endl;
+    return 0;
+}
+
+int main(int argc, char** argv)
+{
+    namespace fs = std::filesystem;
+    try
+    {
+        const fs::path exeDir = fs::absolute(argv[0]).parent_path();
+        const fs::path root2 = exeDir / ".." / "..";
+        const fs::path root3 = exeDir / ".." / ".." / "..";
+        if (fs::exists(root2 / "dataset") && fs::exists(root2 / "CMakeLists.txt"))
+            fs::current_path(fs::weakly_canonical(root2));
+        else if (fs::exists(root3 / "dataset") && fs::exists(root3 / "CMakeLists.txt"))
+            fs::current_path(fs::weakly_canonical(root3));
+        else
+            std::cerr << "warning: project root not found\n";
+        std::cout << "CWD: " << fs::current_path().string() << "\n";
+        if (argc >= 2 && std::string(argv[1]) == "--probe")
+            return runProbe(argc >= 3 ? std::max(1, std::stoi(argv[2])) : 1);
+        return runTraining();
+    }
+    catch (const std::exception& e)
+    {
+        std::cerr << "FATAL: " << e.what() << "\n";
+        return 1;
+    }
+    catch (...)
+    {
+        std::cerr << "FATAL: unknown exception\n";
+        return 1;
+    }
+}
+
+
+
+
+
+// files\deepfar\model\src\wav_loader.cpp
+#include "wav_loader.h"
+#include <fstream>
+#include <vector>
+#include <stdexcept>
+#include <cstdint>
+#include <iostream>
+
+namespace deepfar
+{
+    torch::Tensor loadWav8Ch(const std::string& filepath)
+    {
+        std::ifstream f(filepath, std::ios::binary);
+        if (!f) throw std::runtime_error("Cannot open file: " + filepath);
+
+        char riff[4], wave[4];
+        uint32_t riffSize;
+        f.read(riff, 4);
+        f.read(reinterpret_cast<char*>(&riffSize), 4);
+        f.read(wave, 4);
+
+        if (std::string(riff, 4) != "RIFF" || std::string(wave, 4) != "WAVE")
+        {
+            throw std::runtime_error("Not a RIFF/WAVE file: " + filepath);
+        }
+
+        uint16_t audioFormat = 0, numChannels = 0, bitsPerSample = 0;
+        uint32_t sampleRate = 0, dataSize = 0;
+
+        while (f)
+        {
+            char chunkId[4];
+            uint32_t chunkSize;
+            f.read(chunkId, 4);
+            f.read(reinterpret_cast<char*>(&chunkSize), 4);
+            if (!f) break;
+
+            std::string id(chunkId, 4);
+            if (id == "fmt ")
+            {
+                f.read(reinterpret_cast<char*>(&audioFormat), 2);
+                f.read(reinterpret_cast<char*>(&numChannels), 2);
+                f.read(reinterpret_cast<char*>(&sampleRate), 4);
+                f.seekg(6, std::ios::cur); // skip byteRate & blockAlign
+                f.read(reinterpret_cast<char*>(&bitsPerSample), 2);
+                if (chunkSize > 16) f.seekg(chunkSize - 16, std::ios::cur);
+            }
+            else if (id == "data")
+            {
+                dataSize = chunkSize;
+                break;
+            }
+            else
+            {
+                f.seekg(chunkSize, std::ios::cur);
+            }
+        }
+
+        if (audioFormat != 3 || bitsPerSample != 32 || numChannels != 8 || sampleRate != 22050)
+        {
+            throw std::runtime_error("Unsupported WAV format. Expected: float32, 8ch, 22050Hz.");
+        }
+
+        const int numSamples = dataSize / (numChannels * sizeof(float));
+        std::vector<float> buffer(numSamples * numChannels);
+        f.read(reinterpret_cast<char*>(buffer.data()), dataSize);
+
+        auto options = torch::TensorOptions().dtype(torch::kFloat32);
+        torch::Tensor tensor = torch::from_blob(buffer.data(), {numSamples, numChannels}, options);
+
+        // Транспонируем в [8, N] и делаем непрерывным в памяти
+        return tensor.transpose(0, 1).contiguous();
+    }
+} // namespace deepfar
+
+
+
+
+
+// files\deepfar\simulator\CMakeLists.txt
+# simulator
+add_executable(simulator
+        main.cpp
+        core/source_model.cpp
+        core/propagation.cpp
+        core/scene.cpp
+        core/ocean_noise.cpp
+        core/dolphin_whistle_test.cpp
+        dataset/generator.cpp
+)
+
+target_include_directories(simulator PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/core
+)
+
+target_link_libraries(simulator PRIVATE common)
+
+
+
+
+// files\deepfar\simulator\main.cpp
+#define NOMINMAX
+#include "types.h"
+#include "math_constants.h"
+#include "uca_geometry.h"
+#include "source_model.h"
+#include "scene.h"
+#include "dataset/generator.h"
+#include "params.h"
+#include "core/dolphin_whistle_test.h"
+
+#include <iostream>
+#include <iomanip>
+#include <array>
+#include <vector>
+#include <fstream>
+#include <cstdint>
+#include <string>
+#include <algorithm>
+#include <memory>
+#include <windows.h>
+
+using namespace hydro;
+
+// ------------------------------------------------------------
+//  WAV-писатель (для одиночных тестовых файлов).
+// ------------------------------------------------------------
+template<typename Channels>
+static bool writeWavFloat32(const std::string &path,
+                            const Channels &channels,
+                            int sampleRate) {
+    if (channels.empty()) return false;
+    const uint16_t numChannels = static_cast<uint16_t>(channels.size());
+    const size_t numSamples = channels[0].size();
+    for (const auto &ch: channels) {
+        if (ch.size() != numSamples) return false;
+    }
+
+    std::ofstream f(path, std::ios::binary);
+    if (!f) return false;
+
+    const uint32_t dataBytes = static_cast<uint32_t>(numSamples * numChannels * 4);
+    const uint32_t fmtChunkSize = 16;
+    const uint16_t audioFormat = 3;
+    const uint16_t bitsPerSample = 32;
+    const uint32_t byteRate = sampleRate * numChannels * (bitsPerSample / 8);
+    const uint16_t blockAlign = numChannels * (bitsPerSample / 8);
+    const uint32_t riffSize = 4 + (8 + fmtChunkSize) + (8 + dataBytes);
+
+    auto writeU32 = [&](uint32_t v) { f.write(reinterpret_cast<const char *>(&v), 4); };
+    auto writeU16 = [&](uint16_t v) { f.write(reinterpret_cast<const char *>(&v), 2); };
+
+    f.write("RIFF", 4);
+    writeU32(riffSize);
+    f.write("WAVE", 4);
+    f.write("fmt ", 4);
+    writeU32(fmtChunkSize);
+    writeU16(audioFormat);
+    writeU16(numChannels);
+    writeU32(sampleRate);
+    writeU32(byteRate);
+    writeU16(blockAlign);
+    writeU16(bitsPerSample);
+    f.write("data", 4);
+    writeU32(dataBytes);
+
+    std::vector<float> frame(numChannels);
+    for (size_t s = 0; s < numSamples; ++s) {
+        for (uint16_t c = 0; c < numChannels; ++c) {
+            frame[c] = channels[c][s];
+        }
+        f.write(reinterpret_cast<const char *>(frame.data()), numChannels * 4);
+    }
+    return true;
+}
+
+// ------------------------------------------------------------
+//  Спектр (DFT) + ASCII-график.
+// ------------------------------------------------------------
+static std::vector<float> amplitudeSpectrum(const std::vector<float> &x) {
+    const int N = static_cast<int>(x.size());
+    const int half = N / 2;
+    std::vector<float> spec(half, 0.0f);
+    std::vector<float> w(N);
+    for (int i = 0; i < N; ++i)
+        w[i] = 0.5f * (1.0f - std::cos(TWO_PI_F * i / (N - 1)));
+
+    for (int k = 0; k < half; ++k) {
+        float re = 0.0f, im = 0.0f;
+        const float wk = -TWO_PI_F * k / N;
+        for (int n = 0; n < N; ++n) {
+            const float xn = x[n] * w[n];
+            const float ang = wk * n;
+            re += xn * std::cos(ang);
+            im += xn * std::sin(ang);
+        }
+        spec[k] = std::sqrt(re * re + im * im) / (N * 0.5f);
+    }
+    return spec;
+}
+
+static void printSpectrumAscii(const std::vector<float> &spectrum,
+                               float fs, int fftSize, int topN = 15) {
+    struct Peak {
+        int bin;
+        float freq;
+        float amp;
+    };
+    std::vector<Peak> peaks;
+    for (int k = 2; k < static_cast<int>(spectrum.size()) - 1; ++k) {
+        if (spectrum[k] > spectrum[k - 1] && spectrum[k] > spectrum[k + 1])
+            peaks.push_back({k, k * fs / fftSize, spectrum[k]});
+    }
+    std::sort(peaks.begin(), peaks.end(),
+              [](const Peak &a, const Peak &b) { return a.amp > b.amp; });
+    if (static_cast<int>(peaks.size()) > topN) peaks.resize(topN);
+    std::sort(peaks.begin(), peaks.end(),
+              [](const Peak &a, const Peak &b) { return a.freq < b.freq; });
+
+    float maxAmp = 0.0f;
+    for (const auto &p: peaks) if (p.amp > maxAmp) maxAmp = p.amp;
+    if (maxAmp <= 0.0f) maxAmp = 1.0f;
+
+    std::cout << "  Freq (Hz)  |  Amplitude  |  Bar\n";
+    std::cout << "  -----------+-------------+--------------------------------\n";
+    for (const auto &p: peaks) {
+        const int barLen = static_cast<int>(30.0f * p.amp / maxAmp + 0.5f);
+        std::string bar(barLen, '#');
+        std::cout << "  " << std::setw(9) << std::fixed << std::setprecision(2)
+                << p.freq << "  |  "
+                << std::setw(9) << std::setprecision(5) << p.amp
+                << "  |  " << bar << "\n";
+    }
+    std::cout << "\n";
+}
+
+// ------------------------------------------------------------
+//  Вспомогательная: спросить y/n.
+// ------------------------------------------------------------
+static int askYesNo(const std::string &prompt) {
+    while (true) {
+        std::cout << prompt << " [y/n/q]: ";
+        std::string line;
+        if (!std::getline(std::cin, line)) return -1;
+        if (line.empty()) continue;
+        char c = static_cast<char>(std::tolower(line[0]));
+        if (c == 'y') return 1;
+        if (c == 'n') return 0;
         if (c == 'q' || c == '0') return -1;
     }
 }
@@ -360,942 +1283,3 @@ static void generateDataset(const UcaGeometry &uca, float fs) {
         sel.profiles = (r == 1);
 
         r = askYesNo("Генерировать Dolphin?            ");
-        if (r < 0) return;
-        sel.dolphin = (r == 1);
-
-        if (sel.profiles || sel.dolphin) break;
-        std::cout << "!!! Хотя бы один класс должен быть выбран. Повторите.\n\n";
-    }
-
-    DatasetParams dp;
-    dp.filesPerClass = 10;
-
-    // --- SNR приёмника ---
-    std::cout << "SNR приёмника (dB) [Enter = " << SCENE_RECEIVER_SNR_DB << "]: ";
-    {
-        std::string line;
-        std::getline(std::cin, line);
-        if (!line.empty()) {
-            try { dp.receiverSnrDb = std::stof(line); } catch (...) { dp.receiverSnrDb = SCENE_RECEIVER_SNR_DB; }
-        } else {
-            dp.receiverSnrDb = SCENE_RECEIVER_SNR_DB;
-        }
-    }
-
-    // --- Файлов на класс ---
-    int n = 0;
-    std::cout << "Сколько файлов на класс? [Enter = 10]: ";
-    {
-        std::string line;
-        std::getline(std::cin, line);
-        if (!line.empty()) {
-            try { n = std::stoi(line); } catch (...) { n = 0; }
-        }
-    }
-    if (n <= 0) n = 10;
-    dp.filesPerClass = n;
-
-    dp.durationSec = SCENE_DURATION_SEC;
-    dp.sampleRate = fs;
-    dp.outputDir = "dataset";
-
-    // Легаси-поля не используются (в Multi всегда рандом + океан).
-    // Оставлены для совместимости структуры.
-
-    DatasetGenerator gen(uca, dp, sel);
-    gen.generate();
-}
-
-// ------------------------------------------------------------
-//  main
-// ------------------------------------------------------------
-int main() {
-#ifdef _WIN32
-    SetConsoleOutputCP(CP_UTF8);
-    SetConsoleCP(CP_UTF8);
-#endif
-
-    std::cout << "=== hydroacoustic ===\n";
-
-    UcaGeometry uca(NUM_CHANNELS, UCA_RADIUS_M);
-    const float fs = static_cast<float>(SAMPLE_RATE);
-
-    while (true) {
-        std::cout << "\n";
-        std::cout << "  1 - Сгенерировать одиночный WAV (интерактивный выбор)\n";
-        std::cout << "  2 - Сгенерировать пакетный датасет\n";
-        std::cout << "  3 - ТЕСТ: свист дельфина (моно, отдельная модель)\n";
-        std::cout << "  0 - Выход\n";
-        std::cout << "Выбор: ";
-
-        std::string choice;
-        if (!std::getline(std::cin, choice)) break;
-        if (choice == "0") break;
-
-        if (choice == "1") {
-            generateSingleFiles(uca, fs);
-        } else if (choice == "2") {
-            generateDataset(uca, fs);
-        } else if (choice == "3") {
-            generateWhistleTest(fs);
-        } else {
-            std::cout << "Неизвестный выбор.\n";
-        }
-    }
-
-    std::cout << "Bye.\n";
-    return 0;
-}
-
-
-
-
-
-// files\deepfar\simulator\params.h
-#pragma once
-#include <cstdint>
-#include "types.h"
-
-// ============================================================
-//  ЕДИНЫЙ ИСТОЧНИК ПАРАМЕТРОВ.
-//
-//  ВСЕ ЧИСЛОВЫЕ ЗНАЧЕНИЯ — ЗДЕСЬ.
-//  Структуры данных (PropellerParams, EngineParams, OceanNoiseParams)
-//  находятся в своих заголовках. Они описывают СХЕМУ полей,
-//  а конкретные значения берутся отсюда.
-//
-//  СЕКЦИЯ 1 — фиксированные значения (эталон для одиночных WAV).
-//  СЕКЦИЯ 2 (namespace ds) — диапазоны для датасета.
-// ============================================================
-
-namespace hydro
-{
-    // ============================================================
-    //  СЕКЦИЯ 1. ФИКСИРОВАННЫЕ ЗНАЧЕНИЯ (эталон)
-    // ============================================================
-
-    // ---------- ОБЩИЕ ПАРАМЕТРЫ СЦЕНЫ ----------
-
-    constexpr int SCENE_DURATION_SEC = 5;
-    constexpr float SCENE_AZIMUTH_DEG = 45.0f;
-
-    // ---------- ШУМ ПРИЁМНИКА (глобальный, внутри Propagation) ----------
-    // Чем БОЛЬШЕ число — тем ТИШЕ шум.
-    //   +120 → шум 0 | +40 → почти чисто | +10 → заметный
-    //   0 → шум = сигнал | -10 → сигнал на грани | -40 → только шум
-    constexpr float SCENE_RECEIVER_SNR_DB = 30.0f;
-
-    // ============================================================
-    //  ПАРАМЕТРЫ ИСТОЧНИКА «ВИНТ ПЛ» (PropellerSubmarine)
-    // ============================================================
-
-    constexpr int PROP_NUM_BLADES = 7;
-    constexpr float PROP_RPM = 400.0f;
-    constexpr float PROP_DEPTH_M = 100.0f;
-    constexpr int PROP_NUM_HARMONICS = 6;
-    constexpr float PROP_MODULATION_DEPTH = 0.2f;
-    constexpr float PROP_MODULATION_HZ = 0.3f;
-    constexpr float PROP_CAVITATION = 0.3f;
-    constexpr float PROP_SNR_DB = 30.0f;
-    constexpr uint32_t PROP_SEED = 12345;
-
-    // ============================================================
-    //  ПАРАМЕТРЫ ИСТОЧНИКА «ДВИГАТЕЛЬ ПЛ» (EngineSubmarine)
-    // ============================================================
-
-    constexpr float ENG_RPM = 300.0f;
-    constexpr int ENG_NUM_HARMONICS = 4;
-    constexpr int ENG_NUM_RESONANCES = 3;
-    constexpr float ENG_MECH_NOISE_LEVEL = 0.2f;
-    constexpr float ENG_SNR_DB = 30.0f;
-    constexpr uint32_t ENG_SEED = 54321;
-
-
-    // ============================================================
-    //  ПАРАМЕТРЫ ДЕЛЬФИНА-АФАЛИНЫ (Dolphin, Tursiops truncatus)
-    // ============================================================
-
-    // --- Свисты (коммуникация) ---
-    constexpr int DOLPHIN_WHISTLES_PER_SEC = 3;
-    constexpr float DOLPHIN_WHISTLE_DUR_MIN = 0.4f;
-    constexpr float DOLPHIN_WHISTLE_DUR_MAX = 0.8f;
-    constexpr float DOLPHIN_WHISTLE_FREQ_MIN = 2000.0f;
-    constexpr float DOLPHIN_WHISTLE_FREQ_MAX = 9000.0f;
-    constexpr float DOLPHIN_WHISTLE_SWEEP = 0.6f;
-    constexpr int DOLPHIN_NUM_HARMONICS = 2;
-
-    // --- Щелчки (эхолокация, суррогатные) ---
-    constexpr float DOLPHIN_CLICK_RATE = 1.0f; // серий в секунду
-    constexpr float DOLPHIN_CLICK_DUR_US = 100.0f; // мкс
-    constexpr float DOLPHIN_CLICK_FREQ_MIN = 1000.0f;
-    constexpr float DOLPHIN_CLICK_FREQ_MAX = 8000.0f;
-    constexpr int DOLPHIN_CLICKS_PER_TRAIN = 3;
-
-    // --- Burst pulses (жужжание) ---
-    constexpr float DOLPHIN_BURST_RATE = 0.3f; // вспышек в секунду
-    constexpr float DOLPHIN_BURST_DUR_MIN = 0.3f;
-    constexpr float DOLPHIN_BURST_DUR_MAX = 1.0f;
-    constexpr float DOLPHIN_BURST_CLICK_US = 500.0f; // интервал между щелчками, мкс
-    constexpr float DOLPHIN_BURST_FREQ_MIN = 2000.0f;
-    constexpr float DOLPHIN_BURST_FREQ_MAX = 8000.0f;
-
-    // --- Общие ---
-    constexpr float DOLPHIN_SNR_DB = 30.0f;
-    constexpr uint32_t DOLPHIN_SEED = 77777;
-
-
-    // ============================================================
-    //  ПАРАМЕТРЫ ШУМА ОКЕАНА (OceanNoise). ЭТАП 1: всплески + эхо + волны.
-    // ============================================================
-
-    constexpr float OCEAN_LEVEL = 0.5f;
-
-    // Фон (выключен).
-    // Фон (включён — сшивает волны между собой).
-    constexpr float OCEAN_RUMBLE_WEIGHT = 0.15f;
-    constexpr float OCEAN_MID_WEIGHT = 0.10f;
-    constexpr float OCEAN_HISS_WEIGHT = 0.05f;
-
-    // Насколько фон модулируется волнами (0 = ровный, 1 = сильно дышит).
-    constexpr float OCEAN_BG_MODULATION = 0.7f;
-
-    constexpr float OCEAN_RUMBLE_SLOPE = 0.97f;
-    constexpr float OCEAN_MID_SLOPE = 0.65f;
-    constexpr float OCEAN_HISS_SLOPE = 0.25f;
-
-    // Спайки.
-    // constexpr float OCEAN_SPIKE_RATE        = 3.0f;
-    constexpr float OCEAN_SPIKE_RATE = 0.0f;
-    constexpr float OCEAN_SPIKE_AMP = 0.5f;
-    constexpr float OCEAN_SPIKE_SPATIAL_FRAC = 0.9f;
-
-    constexpr float OCEAN_DROP_TAU_MIN_MS = 8.0f;
-    constexpr float OCEAN_DROP_TAU_MAX_MS = 20.0f;
-
-    constexpr float OCEAN_BUBBLE_TAU_MIN_MS = 40.0f;
-    constexpr float OCEAN_BUBBLE_TAU_MAX_MS = 90.0f;
-    constexpr float OCEAN_BUBBLE_F0_MIN = 500.0f;
-    constexpr float OCEAN_BUBBLE_F0_MAX = 1200.0f;
-    constexpr float OCEAN_BUBBLE_F1_MIN = 150.0f;
-    constexpr float OCEAN_BUBBLE_F1_MAX = 350.0f;
-
-    constexpr float OCEAN_CLICK_TAU_MIN_MS = 4.0f;
-    constexpr float OCEAN_CLICK_TAU_MAX_MS = 10.0f;
-
-    // Эхо.
-    constexpr int OCEAN_ECHO_COUNT = 2;
-    constexpr float OCEAN_ECHO_DELAY_MIN_MS = 80.0f;
-    constexpr float OCEAN_ECHO_DELAY_MAX_MS = 350.0f;
-    constexpr float OCEAN_ECHO_GAIN_MIN = 0.40f;
-    constexpr float OCEAN_ECHO_GAIN_MAX = 0.75f;
-    constexpr float OCEAN_ECHO_AZ_SPREAD_DEG = 55.0f;
-
-    // Волны.
-    constexpr float OCEAN_WAVE_RATE = 0.35f; // 1 волна раз в 2.9 секунды
-    constexpr float OCEAN_WAVE_AMP = 0.25f;
-    constexpr float OCEAN_WAVE_DURATION_MIN_S = 1.5f;
-    constexpr float OCEAN_WAVE_DURATION_MAX_S = 2.5f;
-    constexpr float OCEAN_WAVE_SPATIAL_FRAC = 0.9f;
-
-    // Модуляция (выключена).
-    constexpr float OCEAN_MODULATION_DEPTH = 0.0f;
-    constexpr float OCEAN_MODULATION_HZ = 0.15f;
-
-    constexpr uint32_t OCEAN_SEED = 777;
-
-    // ============================================================
-    //  СЕКЦИЯ 2. ДИАПАЗОНЫ ДЛЯ ДАТАСЕТА.
-    //  Используются ТОЛЬКО в generator.cpp (пункт «2»).
-    // ============================================================
-
-    namespace ds
-    {
-        // --- Винт: сигнал ---
-        constexpr int PROP_NUM_BLADES_MIN = 5;
-        constexpr int PROP_NUM_BLADES_MAX = 9;
-        constexpr float PROP_RPM_MIN = 150.0f;
-        constexpr float PROP_RPM_MAX = 500.0f;
-        constexpr int PROP_NUM_HARMONICS_MIN = 4;
-        constexpr int PROP_NUM_HARMONICS_MAX = 8;
-        constexpr float PROP_MOD_DEPTH_MIN = 0.1f;
-        constexpr float PROP_MOD_DEPTH_MAX = 0.4f;
-        constexpr float PROP_MOD_HZ_MIN = 0.1f;
-        constexpr float PROP_MOD_HZ_MAX = 0.5f;
-
-        // --- Винт: шум ---
-        constexpr float PROP_CAVITATION_MIN = 0.1f;
-        constexpr float PROP_CAVITATION_MAX = 0.5f;
-        constexpr float PROP_SNR_DB_MIN = 20.0f;
-        constexpr float PROP_SNR_DB_MAX = 40.0f;
-
-        // --- Двигатель: сигнал ---
-        constexpr float ENG_RPM_MIN = 200.0f;
-        constexpr float ENG_RPM_MAX = 800.0f;
-        constexpr int ENG_NUM_HARMONICS_MIN = 2;
-        constexpr int ENG_NUM_HARMONICS_MAX = 6;
-        constexpr int ENG_NUM_RESONANCES_MIN = 0;
-        constexpr int ENG_NUM_RESONANCES_MAX = 3;
-
-        // --- Двигатель: шум ---
-        constexpr float ENG_MECH_NOISE_MIN = 0.1f;
-        constexpr float ENG_MECH_NOISE_MAX = 0.4f;
-        constexpr float ENG_SNR_DB_MIN = 20.0f;
-        constexpr float ENG_SNR_DB_MAX = 40.0f;
-
-
-        // --- Дельфин: свисты ---
-        constexpr int   DOLPHIN_WHISTLES_PER_SEC_MIN = 2;
-        constexpr int   DOLPHIN_WHISTLES_PER_SEC_MAX = 5;
-        constexpr float DOLPHIN_WHISTLE_FREQ_MIN_MIN = 1500.0f;
-        constexpr float DOLPHIN_WHISTLE_FREQ_MIN_MAX = 2500.0f;
-        constexpr float DOLPHIN_WHISTLE_FREQ_MAX_MIN = 7000.0f;
-        constexpr float DOLPHIN_WHISTLE_FREQ_MAX_MAX = 10000.0f;
-
-        // --- Дельфин: щелчки ---
-        constexpr float DOLPHIN_CLICK_RATE_MIN = 0.3f;
-        constexpr float DOLPHIN_CLICK_RATE_MAX = 2.0f;
-
-        // --- Дельфин: burst pulses ---
-        constexpr float DOLPHIN_BURST_RATE_MIN = 0.1f;
-        constexpr float DOLPHIN_BURST_RATE_MAX = 0.6f;
-
-        // --- Дельфин: SNR ---
-        constexpr float DOLPHIN_SNR_DB_MIN = 20.0f;
-        constexpr float DOLPHIN_SNR_DB_MAX = 40.0f;
-
-
-        // --- Сцена ---
-        constexpr float SCENE_AZIMUTH_MIN = 0.0f;
-        constexpr float SCENE_AZIMUTH_MAX = 359.9f;
-        constexpr float SCENE_RECEIVER_SNR_MIN = 20.0f;
-        constexpr float SCENE_RECEIVER_SNR_MAX = 40.0f;
-
-        // --- Шум океана (для датасета, шире, чем фиксированный) ---
-        //   От почти полного штиля до сильного шторма.
-        constexpr float OCEAN_LEVEL_MIN = 0.0f;
-        constexpr float OCEAN_LEVEL_MAX = 0.6f;
-
-        //   Всплески — от «спокойно» до «дождя» (часто).
-        constexpr float OCEAN_SPIKE_RATE_MIN = 0.1f;
-        constexpr float OCEAN_SPIKE_RATE_MAX = 5.0f;
-
-        //   Модуляция — глубина и частота.
-        constexpr float OCEAN_MOD_DEPTH_MIN = 0.1f;
-        constexpr float OCEAN_MOD_DEPTH_MAX = 0.5f;
-        constexpr float OCEAN_MOD_HZ_MIN = 0.05f;
-        constexpr float OCEAN_MOD_HZ_MAX = 0.5f;
-    } // namespace ds
-} // namespace hydro
-
-
-
-
-
-// files\deepfar\simulator\core\dolphin_whistle_test.cpp
-#include "dolphin_whistle_test.h"
-#include "math_constants.h"
-
-#include <cmath>
-#include <algorithm>
-
-namespace hydro
-{
-    DolphinWhistleTest::DolphinWhistleTest(const DolphinWhistleTestParams& p)
-        : p_(p), rng_(p.seed)
-    {
-    }
-
-    void DolphinWhistleTest::setParams(const DolphinWhistleTestParams& p)
-    {
-        p_ = p;
-        rng_.seed(p.seed);
-    }
-
-    // ============================================================
-    //  Рендер одной фразы.
-    //
-    //  Основная F0 плавно едет по форме (нисходящая / восходящая / U).
-    //  В хвосте (u > tailStartFrac) F0 уходит в низ (до fEnd × tailEndFrac).
-    //  На каждом отсчёте — 3 гармоники (2×, 3×, 4×) с базовыми
-    //  уровнями harm1Db/harm2Db/harm3Db.
-    // ============================================================
-    void DolphinWhistleTest::renderPhrase(std::vector<float>& buffer,
-                                          int numSamples,
-                                          Phrase& ph)
-    {
-        if (ph.lengthSamples <= 0) return;
-
-        const float fs = p_.fs;
-        const float invFs = 1.0f / fs;
-        const float durSec = static_cast<float>(ph.lengthSamples) * invFs;
-
-        const float h1 = std::pow(10.0f, p_.harm1Db / 20.0f);
-        const float h2 = std::pow(10.0f, p_.harm2Db / 20.0f);
-        const float h3 = std::pow(10.0f, p_.harm3Db / 20.0f);
-
-        float phaseMain = ph.phase;
-        float phaseH[3] = {
-            ph.phase * 0.7f, ph.phase * 0.3f, ph.phase * 0.5f
-        };
-
-        ph.fInstTrace.assign(ph.lengthSamples, 0.0f);
-
-        for (int n = 0; n < ph.lengthSamples; ++n)
-        {
-            const int idx = ph.sampleStart + n;
-            if (idx < 0 || idx >= numSamples) continue;
-
-            const float tLocal = static_cast<float>(n) * invFs;
-            const float u = tLocal / durSec;
-
-            // --- Основная F0 по форме ---
-            float fBase;
-            const float s = 0.5f * (1.0f - std::cos(PI_F * u));
-
-            if (ph.shape == PhraseShape::Descending)
-                fBase = ph.fStart + (ph.fEnd - ph.fStart) * s;
-            else if (ph.shape == PhraseShape::Ascending)
-                fBase = ph.fEnd + (ph.fStart - ph.fEnd) * s;
-            else // UShape
-            {
-                const float mid = 0.5f * (ph.fStart + ph.fEnd);
-                if (u < 0.5f)
-                {
-                    const float v = u * 2.0f;
-                    const float sv = 0.5f * (1.0f - std::cos(PI_F * v));
-                    fBase = ph.fStart + (mid - ph.fStart) * sv;
-                }
-                else
-                {
-                    const float v = (u - 0.5f) * 2.0f;
-                    const float sv = 0.5f * (1.0f - std::cos(PI_F * v));
-                    fBase = mid + (ph.fStart - mid) * sv;
-                }
-            }
-
-            // --- Хвост: уход в низ ---
-            float fInst = fBase;
-            const bool inTail = (u > p_.tailStartFrac);
-            if (inTail)
-            {
-                const float v = (u - p_.tailStartFrac)
-                    / (1.0f - p_.tailStartFrac);
-                const float sv = 0.5f * (1.0f - std::cos(PI_F * v));
-                const float fTail = ph.fEnd * p_.tailEndFrac;
-                fInst = fBase + (fTail - fBase) * sv;
-            }
-
-            // --- Вибрато ---
-            const float vibMain = p_.vibDepthHz * std::sin(TWO_PI_F * p_.vibRateHz * tLocal);
-            fInst += vibMain;
-
-            // Ограничиваем сверху, чтобы не упирался в Найквист
-            if (fInst > p_.fMaxLimit) fInst = p_.fMaxLimit;
-
-            ph.fInstTrace[n] = fInst;
-
-            // --- Огибающая ---
-            float env = 1.0f;
-            if (u < p_.riseFrac)
-                env = 0.5f * (1.0f - std::cos(PI_F * u / p_.riseFrac));
-            else if (u > 1.0f - p_.fallFrac)
-            {
-                const float v = (1.0f - u) / p_.fallFrac;
-                env = 0.5f * (1.0f - std::cos(PI_F * v));
-            }
-
-            // --- AM ---
-            const float am = 1.0f
-                - p_.amDepth * 0.5f
-                + p_.amDepth * 0.5f
-                * std::sin(TWO_PI_F * p_.amRateHz * tLocal);
-
-            // --- Основной тон ---
-            phaseMain += TWO_PI_F * fInst * invFs;
-            if (phaseMain > TWO_PI_F) phaseMain -= TWO_PI_F;
-            float sig = std::sin(phaseMain);
-
-            // Гармоники 2×, 3×, 4× — простые, тихие.
-            // Стрёкот делается отдельно, в renderCrackleForPhrase.
-            const float gains[3] = {h1, h2, h3};
-            for (int k = 0; k < 3; ++k)
-            {
-                const float fH = fInst * float(k + 2);
-                if (fH >= fs * 0.45f) break;
-
-                phaseH[k] += TWO_PI_F * fH * invFs;
-                if (phaseH[k] > TWO_PI_F) phaseH[k] -= TWO_PI_F;
-
-                sig += gains[k] * std::sin(phaseH[k]);
-            }
-
-            buffer[idx] += sig * env * am;
-        }
-    }
-
-    // ============================================================
-    //  Эхо одной фразы.
-    //  Повторяет F0-траекторию, но тише, чуть ниже и растянуто.
-    // ============================================================
-    void DolphinWhistleTest::renderEchoForPhrase(std::vector<float>& buffer,
-                                                 int numSamples,
-                                                 const Phrase& ph)
-    {
-        if (ph.fInstTrace.empty()) return;
-
-        const float fs = p_.fs;
-        const float invFs = 1.0f / fs;
-
-        const int nEcho = std::max(1, p_.echoCount);
-        const float gains[3] = {
-            std::pow(10.0f, p_.echoGain1Db / 20.0f),
-            std::pow(10.0f, p_.echoGain2Db / 20.0f),
-            std::pow(10.0f, p_.echoGain3Db / 20.0f)
-        };
-
-        for (int e = 0; e < nEcho && e < 1; ++e)
-        {
-            const float delay = p_.echoDelayMinMs * 0.001f;
-            const int delaySamples = static_cast<int>(delay * fs);
-            const float gain = gains[e];
-            const float pitch = p_.echoPitchFactor;
-            const float stretch = p_.echoStretch;
-
-            const int echoLen = static_cast<int>(ph.lengthSamples * stretch);
-            const float invEchoDur = 1.0f
-                / (static_cast<float>(echoLen) * invFs);
-
-            float phaseMain = ph.phase * 0.5f;
-            float phaseH[2] = {ph.phase * 0.3f, ph.phase * 0.8f};
-
-            for (int n = 0; n < echoLen; ++n)
-            {
-                const int idx = ph.sampleStart + delaySamples + n;
-                if (idx < 0 || idx >= numSamples) continue;
-
-                const float tLocal = static_cast<float>(n) * invFs;
-                const float u = tLocal * invEchoDur;
-
-                const float srcU = u / stretch;
-                if (srcU < 0.0f || srcU >= 1.0f) continue;
-                const int srcIdx = static_cast<int>(srcU
-                    * static_cast<float>(ph.lengthSamples));
-                if (srcIdx < 0
-                    || srcIdx >= int(ph.fInstTrace.size()))
-                    continue;
-
-                const float fInst = ph.fInstTrace[srcIdx] * pitch;
-                const float env = std::exp(-u * 1.5f);
-
-                phaseMain += TWO_PI_F * fInst * invFs;
-                if (phaseMain > TWO_PI_F) phaseMain -= TWO_PI_F;
-                float sig = std::sin(phaseMain);
-
-                for (int k = 0; k < 2 && k < p_.numHarmonics; ++k)
-                {
-                    const float fH = fInst * float(k + 2);
-                    if (fH >= fs * 0.45f) break;
-                    phaseH[k] += TWO_PI_F * fH * invFs;
-                    if (phaseH[k] > TWO_PI_F) phaseH[k] -= TWO_PI_F;
-                    const float a = 0.4f / float(k + 1);
-                    sig += a * std::sin(phaseH[k]);
-                }
-
-                buffer[idx] += sig * env * gain;
-            }
-        }
-    }
-
-
-    // ============================================================
-    //  Стрёкот — ШУМОВАЯ АРХИТЕКТУРА (правильный BPF).
-    //
-    //  Шумовой источник — сумма синусов на случайных частотах
-    //  в полосе 4–8 кГц. Это даёт «звонкость» в П3.
-    //
-    //  Амплитуда пульсирует серией коротких гауссовых импульсов
-    //  с частотой 30–60 Гц. Каждый импульс — 1–3 мс.
-    // ============================================================
-    void DolphinWhistleTest::renderCrackleForPhrase(
-        std::vector<float>& buffer, int numSamples, const Phrase& ph)
-    {
-        if (!ph.hasCrackle) return;
-        if (p_.crackleLevel <= 0.0f) return;
-
-        const float fs = p_.fs;
-        const float invFs = 1.0f / fs;
-
-        // Начало стрёкота — с crackleStartU фразы, до конца.
-        const int crackleStart = ph.sampleStart
-            + static_cast<int>(ph.lengthSamples * p_.crackleStartU);
-        const int crackleEnd = ph.sampleStart + ph.lengthSamples;
-
-        const int totalLen = crackleEnd - crackleStart;
-        if (totalLen <= 0) return;
-
-        const float totalDurSec = static_cast<float>(totalLen) * invFs;
-
-        // --- Параметры серии (случайные) ---
-        std::uniform_real_distribution<float> pulseDist(
-            p_.cracklePulseHzMin, p_.cracklePulseHzMax);
-        std::uniform_real_distribution<float> phaseDist(0.0f, TWO_PI_F);
-
-        const float pulseHz = pulseDist(rng_);
-
-        // --- Шумовой источник: сумма синусов в полосе 4–8 кГц ---
-        // 16 синусов на случайных частотах в полосе.
-        constexpr int N_SINES = 16;
-        std::vector<float> sineFreqs(N_SINES);
-        std::vector<float> sinePhases(N_SINES);
-        std::uniform_real_distribution<float> freqDist(
-            p_.crackleBpfLowHz, p_.crackleBpfHighHz);
-        for (int k = 0; k < N_SINES; ++k)
-        {
-            sineFreqs[k] = freqDist(rng_);
-            sinePhases[k] = phaseDist(rng_);
-        }
-
-        // --- Серия гауссовых импульсов ---
-        // Моменты импульсов — с частотой pulseHz.
-        std::vector<float> pulseCenters;
-        {
-            const float period = 1.0f / pulseHz;
-            float t = 0.0f;
-            while (t < totalDurSec)
-            {
-                pulseCenters.push_back(t);
-                t += period;
-            }
-        }
-
-        // Длительность импульса (гауссова) — 1–3 мс.
-        // Берём среднее — 2 мс, tau = 1 мс.
-        const float tau = 0.001f;
-        const float invTau2 = 1.0f / (tau * tau);
-
-        // --- Рендер ---
-        for (int n = 0; n < totalLen; ++n)
-        {
-            const int idx = crackleStart + n;
-            if (idx < 0 || idx >= numSamples) continue;
-
-            const float tLocal = static_cast<float>(n) * invFs;
-            const float u = tLocal / totalDurSec;
-
-            // --- Огибающая серии ---
-            float env = 1.0f;
-            if (u < p_.crackleRiseFrac)
-                env = 0.5f * (1.0f - std::cos(PI_F * u
-                    / p_.crackleRiseFrac));
-            else if (u > 1.0f - p_.crackleFallFrac)
-            {
-                const float v = (1.0f - u) / p_.crackleFallFrac;
-                env = 0.5f * (1.0f - std::cos(PI_F * v));
-            }
-
-            // --- Пульсирующая огибающая ---
-            float pulseEnv = 0.0f;
-            for (float pc : pulseCenters)
-            {
-                const float dt = tLocal - pc;
-                if (dt < -0.005f || dt > 0.005f) continue;
-                const float g = std::exp(-(dt * dt) * invTau2);
-                if (g > pulseEnv) pulseEnv = g;
-            }
-            if (pulseEnv < 1e-4f) continue;
-
-            // --- Шумовой источник: сумма синусов ---
-            float carrier = 0.0f;
-            for (int k = 0; k < N_SINES; ++k)
-            {
-                carrier += std::sin(TWO_PI_F * sineFreqs[k]
-                    * tLocal + sinePhases[k]);
-            }
-            // Нормировка: 1/sqrt(N), чтобы RMS не рос.
-            carrier /= std::sqrt(static_cast<float>(N_SINES));
-
-            // --- Итог ---
-            buffer[idx] += carrier * pulseEnv * env * p_.crackleLevel;
-        }
-    }
-
-    // ============================================================
-    //  Шум моря — очень тихий, HP-фильтр (без НЧ-гула).
-    // ============================================================
-    void DolphinWhistleTest::renderSeaNoise(std::vector<float>& buffer,
-                                            int numSamples)
-    {
-        if (p_.seaNoiseLevel <= 0.0f) return;
-
-        const float fs = p_.fs;
-        const float invFs = 1.0f / fs;
-        const float fc = p_.seaNoiseHP;
-        const float a = std::exp(-TWO_PI_F * fc * invFs);
-        float lp = 0.0f;
-
-        for (int n = 0; n < numSamples; ++n)
-        {
-            const float t = static_cast<float>(n) * invFs;
-
-            const float white = gauss_(rng_);
-            lp = a * lp + (1.0f - a) * white;
-            const float hp = white - lp;
-
-            const float am = 1.0f
-                - p_.seaNoiseAmDepth * 0.5f
-                + p_.seaNoiseAmDepth * 0.5f
-                * std::sin(TWO_PI_F * p_.seaNoiseAmHz * t);
-
-            buffer[n] += hp * am * p_.seaNoiseLevel;
-        }
-    }
-
-    // ============================================================
-    //  Главный метод.
-    // ============================================================
-    void DolphinWhistleTest::generate(float* out, int numSamples)
-    {
-        if (numSamples <= 0) return;
-
-        for (int n = 0; n < numSamples; ++n) out[n] = 0.0f;
-
-        std::vector<float> buffer(numSamples, 0.0f);
-        rng_.seed(p_.seed);
-
-        const float fs = p_.fs;
-        const float totalDurSec = static_cast<float>(numSamples) / fs;
-
-        std::uniform_real_distribution<float> phraseDurDist(
-            p_.phraseDurMin, p_.phraseDurMax);
-        std::uniform_real_distribution<float> pauseDist(
-            p_.pauseMinMs * 0.001f, p_.pauseMaxMs * 0.001f);
-        std::uniform_real_distribution<float> fStartDist(
-            p_.fStartMin, p_.fStartMax);
-        std::uniform_real_distribution<float> fEndDist(
-            p_.fEndMin, p_.fEndMax);
-        std::uniform_real_distribution<float> phaseDist(0.0f, TWO_PI_F);
-        std::uniform_real_distribution<float> startSilenceDist(
-            p_.startSilenceMin, p_.startSilenceMax);
-        std::uniform_real_distribution<float> endSilenceDist(
-            p_.endSilenceMin, p_.endSilenceMax);
-        std::uniform_real_distribution<float> uniform01(0.0f, 1.0f);
-
-        const float tStart = startSilenceDist(rng_);
-        const float tEnd = totalDurSec - endSilenceDist(rng_);
-
-        std::vector<Phrase> phrases;
-
-        // --- Основные фразы ---
-        float t = tStart;
-        while (t < tEnd && int(phrases.size()) < p_.phraseCount)
-        {
-            const float phraseDur = phraseDurDist(rng_);
-            if (t + phraseDur > tEnd) break;
-
-            Phrase ph;
-            ph.sampleStart = static_cast<int>(t * fs);
-            ph.lengthSamples = static_cast<int>(phraseDur * fs);
-            ph.fStart = fStartDist(rng_);
-            ph.fEnd = fEndDist(rng_);
-            ph.phase = phaseDist(rng_);
-            ph.hasCrackle = (uniform01(rng_) < p_.crackleProb);
-            ph.shape = PhraseShape::Descending;
-
-            phrases.push_back(ph);
-            t += phraseDur + pauseDist(rng_);
-        }
-
-        // --- Альтернативные фразы (накладываются) ---
-        for (int k = 0; k < p_.altPhraseCount; ++k)
-        {
-            const float phraseDur = phraseDurDist(rng_);
-            const float tRange = tEnd - tStart - phraseDur;
-            if (tRange <= 0.0f) break;
-            const float tPos = tStart + uniform01(rng_) * tRange;
-
-            Phrase ph;
-            ph.sampleStart = static_cast<int>(tPos * fs);
-            ph.lengthSamples = static_cast<int>(phraseDur * fs);
-            ph.fStart = fStartDist(rng_);
-            ph.fEnd = fEndDist(rng_);
-            ph.phase = phaseDist(rng_);
-            ph.hasCrackle = (uniform01(rng_) < p_.crackleProb);
-            ph.shape = (k % 2 == 0)
-                           ? PhraseShape::UShape
-                           : PhraseShape::Ascending;
-
-            phrases.push_back(ph);
-        }
-
-        renderSeaNoise(buffer, numSamples);
-
-        for (auto& ph : phrases)
-        {
-            renderPhrase(buffer, numSamples, ph);
-            renderEchoForPhrase(buffer, numSamples, ph);
-            renderCrackleForPhrase(buffer, numSamples, ph);
-        }
-
-        // --- Нормализация по пику к 0.95 ---
-        float maxAbs = 0.0f;
-        for (int n = 0; n < numSamples; ++n)
-        {
-            const float a = std::fabs(buffer[n]);
-            if (a > maxAbs) maxAbs = a;
-        }
-        const float scale = (maxAbs > 1e-9f) ? (0.95f / maxAbs) : 1.0f;
-
-        for (int n = 0; n < numSamples; ++n)
-            out[n] = buffer[n] * scale;
-    }
-} // namespace hydro
-
-
-
-
-
-// files\deepfar\simulator\core\dolphin_whistle_test.h
-#pragma once
-#include <vector>
-#include <cstdint>
-#include <random>
-
-// ============================================================
-//  DolphinWhistleTest — модель свиста дельфина.
-//
-//  v9: СВИСТ + ЭХО + СТРЁКОТ (импульсный).
-//
-//  Структура:
-//    1. Начальная тишина.
-//    2. Серия фраз (нисходящие + U-образный + восходящий).
-//    3. Каждая фраза:
-//       - основной тон с ЧМ и вибрато;
-//       - 3 гармоники (2×, 3×, 4×);
-//       - огибающая с плавным входом и выходом.
-//    4. Эхо каждой фразы — задержка 80 мс.
-//    5. Стрёкот — серия коротких звонких импульсов в конце фразы.
-//    6. Конечная тишина.
-// ============================================================
-
-namespace hydro
-{
-    enum class PhraseShape
-    {
-        Descending,
-        Ascending,
-        UShape,
-    };
-
-    struct DolphinWhistleTestParams
-    {
-        float fs = 22050.0f;
-        float durationSec = 5.0f;
-
-        // --- Фразы ---
-        int phraseCount = 4;
-        int altPhraseCount = 2;
-        float phraseDurMin = 0.40f;
-        float phraseDurMax = 0.90f;
-
-        // --- F0 ---
-        float fStartMin = 2000.0f;
-        float fStartMax = 3000.0f;
-        float fEndMin = 800.0f;
-        float fEndMax = 1200.0f;
-
-        // --- Хвост ---
-        float tailStartFrac = 0.50f;
-        float tailEndFrac = 0.35f;
-
-        // --- Огибающая ---
-        float riseFrac = 0.15f;
-        float fallFrac = 0.25f;
-
-        // --- Тембр ---
-        int numHarmonics = 3;
-        float harm1Db = -20.0f; // Было -12.0, сделали тише
-        float harm2Db = -30.0f; // Было -18.0
-        float harm3Db = -40.0f; // Было -24.0
-        float harm4Db = -50.0f; // Было -30.0
-
-        // --- Ограничитель верхней частоты ---
-        float fMaxLimit = 6000.0f; // Чтобы свист не улетал в 11025 Гц
-
-        // --- Вибрато ---
-        float vibDepthHz = 10.0f;
-        float vibRateHz = 6.0f;
-
-        // --- AM ---
-        float amDepth = 0.10f;
-        float amRateHz = 3.0f;
-
-        // --- Паузы ---
-        float pauseMinMs = 200.0f;
-        float pauseMaxMs = 500.0f;
-
-        // --- Тишина ---
-        float startSilenceMin = 0.3f;
-        float startSilenceMax = 0.6f;
-        float endSilenceMin = 0.3f;
-        float endSilenceMax = 0.6f;
-
-        // --- Эхо ---
-        int echoCount = 1;
-        float echoDelayMinMs = 80.0f;
-        float echoDelayMaxMs = 80.0f;
-        float echoGain1Db = -15.0f;
-        float echoGain2Db = -22.0f;
-        float echoGain3Db = -28.0f;
-        float echoPitchFactor = 0.98f;
-        float echoStretch = 1.0f;
-
-
-        // --- Стрёкот: ШУМОВАЯ АРХИТЕКТУРА.
-        //
-        //  Не тон. Шум. BPF 4–8 кГц + пульсирующая огибающая
-        //  с частотой 30–60 Гц. Это — «треск».
-        // ---
-        // ============================================================
-        //  Стрёкот — параметры.
-        //  Модель: шум (сумма синусов в полосе 4–10 кГц)
-        //          × пульсация (серия коротких импульсов)
-        //          × огибающая серии.
-        // ============================================================
-
-        // Вероятность, что фраза закончится стрёкотом.
-        //   1.0 = всегда, 0.5 = в половине фраз, 0.0 = никогда.
-        float crackleProb = 1.0f;
-
-        // Общая громкость стрёкота.
-        //   Больше → громче. Меньше → тише.
-        //   Начните с 1.0. Если тихо — 2.0. Если громко — 0.5.
-        float crackleLevel = 2.0f;
-
-        // Нижняя граница полосы шумового источника (Гц).
-        //   Это — «низ» тембра стрёкота.
-        //   Меньше → глуше, больше → выше.
-        //   4000 — хорошая отправная точка.
-        float crackleBpfLowHz = 2000.0f;
-
-        // Верхняя граница полосы шумового источника (Гц).
-        //   Это — «верх» тембра. Чем выше — тем звонче.
-        //   Внимание: не должна превышать 11025 Гц
-        //   (половина частоты дискретизации 22050).
-        //   10000 — близко к максимуму, очень звонко.
-        //   Если «слишком звонко» — 9000.
-        float crackleBpfHighHz = 9000.0f;
-
-        // Частота пульсации (трещания) — МИНИМУМ (Гц).
-        //   Это — «как часто идут щелчки».
-        //   Больше → чаще. Меньше → реже.
-        //   50 — 50 щелчков в секунду.
-        float cracklePulseHzMin = 50.0f;
-
-        // Частота пульсации (трещания) — МАКСИМУМ (Гц).
-        //   Каждая серия получает случайную частоту
-        //   в диапазоне [Min, Max].
-        //   Если хотите одинаковую частоту — сделайте Min = Max.
-        float cracklePulseHzMax = 80.0f;
-
-        // Длительность ОДНОГО импульса (щелчка) — МИНИМУМ (мс).
-        //   Это — «как долго звучит каждый щелчок».

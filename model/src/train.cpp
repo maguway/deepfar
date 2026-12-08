@@ -1,222 +1,26 @@
 #define NOMINMAX
-#include "wav_loader.h"
+#include "train_utils.h" // loadTrainEntries, hungarianLossBatch, BatchPrefetcher
 #include "features.h"
 #include "net.h"
 #include "hungarian.h"
 
-#include <nlohmann/json.hpp>
-
 #include <iostream>
-#include <fstream>
+#include <iomanip>
 #include <windows.h>
 #include <algorithm>
 #include <random>
 #include <cmath>
-#include <unordered_map>
-#include <stdexcept>
-#include <set>
 #include <filesystem>
+#include <chrono>
+#include <cstdio>
+#include <memory>
+#include <vector>
 
 using namespace deepfar;
 
-static void azToSinCos(float azDeg, float& s, float& c)
-{
-    if (azDeg < 0.0f)
-    {
-        s = 0.0f;
-        c = 0.0f;
-        return;
-    }
-    const float r = azDeg * 3.14159265358979323846f / 180.0f;
-    s = std::sin(r);
-    c = std::cos(r);
-}
-
-static int trainClassIdFromName(const std::string& name)
-{
-    static const std::vector<std::string> names = {
-        "Sub_Heavy", "Sub_Fast", "Sub_Stealth", "Sub_Rusty",
-        "Sub_Medium", "Dolphin"
-    };
-    for (int i = 0; i < static_cast<int>(names.size()); ++i)
-        if (names[i] == name) return i;
-    return -1;
-}
-
-struct TrainEntry
-{
-    std::string file;
-    std::vector<std::pair<int, float>> objects;
-};
-
-static std::vector<TrainEntry> loadTrainEntries(const std::string& labelsPath)
-{
-    std::ifstream f(labelsPath);
-    if (!f) throw std::runtime_error("cannot open " + labelsPath);
-    nlohmann::json j;
-    f >> j;
-    const nlohmann::json* arr = nullptr;
-    if (j.is_array()) arr = &j;
-    else if (j.contains("files") && j["files"].is_array()) arr = &j["files"];
-    else throw std::runtime_error("unexpected labels.json structure");
-    std::vector<TrainEntry> out;
-    out.reserve(arr->size());
-    for (const auto& e : *arr)
-    {
-        TrainEntry te;
-        te.file = e.at("file").get<std::string>();
-        if (e.contains("sources") && e["sources"].is_array())
-        {
-            for (const auto& s : e["sources"])
-            {
-                const std::string cn = s.at("class").get<std::string>();
-                const int cid = trainClassIdFromName(cn);
-                if (cid < 0) continue;
-                const float az = s.value("azimuth_deg", 0.0f);
-                te.objects.emplace_back(cid, az);
-            }
-        }
-        out.push_back(std::move(te));
-    }
-    return out;
-}
-
 // ============================================================
-//  Батчевый Hungarian loss: cost на GPU, один .cpu() на батч.
-//
-//  classLogits: [B, 10, 6]  (до сигмоиды)
-//  azPred:      [B, 10, 2]  (sin, cos)
-//  objects:     [B] — списки (classId, az), длина K_b <= 10
-//
-//  cost[b][i][j] = BCE(sigmoid(logits[b,i]), one_hot(class_j))
-//                 + (1 - dot(azPred[b,i], az_j)) / 2
-//
-//  Возвращает скаляр (среднее по батчу).
-// ============================================================
-static torch::Tensor hungarianLossBatch(
-    const torch::Tensor& classLogits, // [B,10,6]
-    const torch::Tensor& azPred, // [B,10,2]
-    const std::vector<std::vector<std::pair<int, float>>>& objects)
-{
-    const int B = static_cast<int>(classLogits.size(0));
-    const int N = MAX_OBJECTS_PER_FILE;
-    const int C = NUM_CLASSES;
-
-    int maxK = 0;
-    for (const auto& o : objects) maxK = std::max(maxK, (int)o.size());
-    if (maxK == 0)
-    {
-        auto target = torch::zeros_like(classLogits);
-        return torch::binary_cross_entropy_with_logits(
-            classLogits, target,
-            /*weight=*/torch::Tensor(),
-            /*pos_weight=*/torch::Tensor(),
-            /*reduction=*/torch::Reduction::Mean);
-    }
-
-    auto dev = classLogits.device();
-    auto optsF = torch::TensorOptions().dtype(torch::kFloat32).device(dev);
-
-    // one-hot targets [B, maxK, C] и azTrue [B, maxK, 2] на GPU.
-    auto targets = torch::zeros({B, maxK, C}, optsF);
-    auto azTrue = torch::zeros({B, maxK, 2}, optsF);
-    std::vector<int> Ks(B, 0);
-
-    for (int b = 0; b < B; ++b)
-    {
-        const int K = static_cast<int>(objects[b].size());
-        Ks[b] = K;
-        for (int j = 0; j < K; ++j)
-        {
-            targets[b][j][objects[b][j].first] = 1.0f;
-            float s, c;
-            azToSinCos(objects[b][j].second, s, c);
-            azTrue[b][j][0] = s;
-            azTrue[b][j][1] = c;
-        }
-    }
-
-    // BCE per (b,i,j): sigmoid(logits[b,i,:]) vs targets[b,j,:].
-    // logits: [B,10,6] -> [B,10,1,6]; targets: [B,maxK,6] -> [B,1,maxK,6].
-    auto logitsE = classLogits.unsqueeze(2); // [B,10,1,6]
-    auto tgtE = targets.unsqueeze(1); // [B,1,maxK,6]
-    auto bce4 = torch::binary_cross_entropy_with_logits(
-        logitsE.expand({B, N, maxK, C}),
-        tgtE.expand({B, N, maxK, C}),
-        /*weight=*/torch::Tensor(),
-        /*pos_weight=*/torch::Tensor(),
-        /*reduction=*/torch::Reduction::None); // [B,10,maxK,6]
-    auto bce = bce4.mean(-1); // [B,10,maxK]
-
-    // cosine: 1 - dot(azPred[b,i], azTrue[b,j]); azPred [B,10,2], azTrue [B,maxK,2].
-    auto dot = torch::matmul(azPred, azTrue.transpose(1, 2)); // [B,10,maxK]
-    auto cosDist = (1.0 - dot) * 0.5;
-
-    auto cost = bce + cosDist; // [B,10,maxK]
-
-    // Один .cpu() на батч.
-    auto costCpu = cost.detach().cpu().contiguous();
-    const float* costPtr = costCpu.data_ptr<float>();
-    const int maxKcost = static_cast<int>(costCpu.size(2));
-
-    std::vector<std::vector<int>> assigns(B);
-    for (int b = 0; b < B; ++b)
-    {
-        const int K = Ks[b];
-        if (K == 0) continue;
-        std::vector<std::vector<double>> cm(N, std::vector<double>(K, 0.0));
-        for (int i = 0; i < N; ++i)
-            for (int j = 0; j < K; ++j)
-                cm[i][j] = costPtr[(b * N + i) * maxKcost + j];
-        assigns[b] = hungarianSolve(cm);
-    }
-
-    // Loss: BCE по назначенным парам + cosine + penalty.
-    auto loss = torch::zeros({}, optsF);
-    auto probs = torch::sigmoid(classLogits); // [B,10,6]
-
-    for (int b = 0; b < B; ++b)
-    {
-        const int K = Ks[b];
-        if (K == 0)
-        {
-            auto tgt0 = torch::zeros({N, C}, optsF);
-            loss = loss + torch::binary_cross_entropy_with_logits(
-                classLogits[b], tgt0,
-                /*weight=*/torch::Tensor(),
-                /*pos_weight=*/torch::Tensor(),
-                /*reduction=*/torch::Reduction::Mean);
-            continue;
-        }
-
-        std::vector<char> used(N, 0);
-        for (int j = 0; j < K; ++j)
-        {
-            const int i = assigns[b][j];
-            if (i < 0) continue;
-            used[i] = 1;
-
-            auto bceTerm = torch::binary_cross_entropy_with_logits(
-                classLogits[b][i], targets[b][j],
-                /*weight=*/torch::Tensor(),
-                /*pos_weight=*/torch::Tensor(),
-                /*reduction=*/torch::Reduction::Mean);
-            auto cosTerm = (1.0 - (azPred[b][i] * azTrue[b][j]).sum()) * 0.5;
-            loss = loss + bceTerm + cosTerm;
-        }
-        for (int i = 0; i < N; ++i)
-        {
-            if (used[i]) continue;
-            loss = loss + 0.1 * probs[b][i].max();
-        }
-        loss = loss / static_cast<float>(K);
-    }
-
-    return loss / static_cast<float>(B);
-}
-
-// ============================================================
-//  Быстрая диагностика на val: recall + MAE + confident heads.
+//  Валидация: ОДИН проход по файлам — loss + recall + MAE +
+//  confident heads. (Раньше файлы читались и считались дважды.)
 // ============================================================
 struct ValStats
 {
@@ -226,37 +30,37 @@ struct ValStats
     int confidentHeads = 0;
 };
 
-static ValStats computeValStats(
+static float runValidation(
     const std::shared_ptr<ClassifierNet>& model,
     const std::vector<TrainEntry>& entries,
     const std::vector<size_t>& valIdx,
     torch::Device device,
-    int batch_size)
+    int batch_size,
+    ValStats& st)
 {
-    ValStats st;
+    torch::NoGradGuard no_grad;
+    model->eval();
+
+    st = ValStats{};
     double sumErr = 0.0;
     int nErr = 0;
-    torch::NoGradGuard no_grad;
+    float lossSum = 0.0f;
+    int nBatches = 0;
 
-    for (size_t i0 = 0; i0 < valIdx.size(); i0 += batch_size)
+    BatchPrefetcher pf(entries, valIdx, batch_size, device.is_cuda());
+    Batch batch;
+    while (pf.next(batch))
     {
-        const size_t end = std::min(i0 + batch_size, valIdx.size());
-        const int B = static_cast<int>(end - i0);
-
-        std::vector<torch::Tensor> specs;
-        std::vector<std::vector<std::pair<int, float>>> objs;
-        specs.reserve(B);
-        objs.reserve(B);
-        for (size_t v = i0; v < end; ++v)
-        {
-            const auto& te = entries[valIdx[v]];
-            specs.push_back(loadWav8Ch("dataset/" + te.file));
-            objs.push_back(te.objects);
-        }
-
-        auto audio = torch::stack(specs).to(device);
+        auto audio = batch.audio.to(device, /*non_blocking=*/true);
         auto inputs = computeSpectrogram(audio);
         auto out = model->forward(inputs);
+
+        auto loss = hungarianLossBatch(out.classLogits, out.azimuthSinCos, batch.objs);
+        lossSum += loss.item<float>();
+        ++nBatches;
+
+        const auto& objs = batch.objs;
+        const int B = static_cast<int>(objs.size());
 
         auto clsProb = torch::sigmoid(out.classLogits).detach().cpu().contiguous();
         auto az = out.azimuthSinCos.detach().cpu().contiguous();
@@ -300,11 +104,19 @@ static ValStats computeValStats(
                     const double cs = (1.0 - (ps * s + pc * c)) * 0.5;
                     cm[h][j] = bce + cs;
                 }
-            auto as = hungarianSolve(cm);
+            auto as = hungarianAssign(cm);
             for (int j = 0; j < K; ++j)
             {
-                const int h = (j < (int)as.size()) ? as[j] : -1;
+                const int h = (j < static_cast<int>(as.size())) ? as[j] : -1;
                 if (h < 0) continue;
+                // Засчитываем объект, только если назначенная голова уверена (p > 0.5)
+                // и угадала класс. Раньше «Recall» всегда был 100%: венгерский алгоритм
+                // назначает голову каждому объекту независимо от качества предсказания.
+                const float* hp = cp + (b * MAX_OBJECTS_PER_FILE + h) * NUM_CLASSES;
+                int bestC = 0;
+                for (int c = 1; c < NUM_CLASSES; ++c)
+                    if (hp[c] > hp[bestC]) bestC = c;
+                if (bestC != objs[b][j].first || hp[bestC] <= 0.5f) continue;
                 ++st.matched;
                 const float s = ap[(b * MAX_OBJECTS_PER_FILE + h) * 2 + 0];
                 const float c = ap[(b * MAX_OBJECTS_PER_FILE + h) * 2 + 1];
@@ -319,7 +131,7 @@ static ValStats computeValStats(
         }
     }
     if (nErr > 0) st.maeDeg = sumErr / nErr;
-    return st;
+    return lossSum / static_cast<float>(std::max(1, nBatches));
 }
 
 static int runTraining()
@@ -331,12 +143,21 @@ static int runTraining()
     {
         device = torch::Device(torch::kCUDA);
         std::cout << "CUDA is available! Training on GPU.\n";
+        std::cout << "CUDA devices: " << torch::cuda::device_count()
+            << ", cuDNN: " << (torch::cuda::cudnn_is_available() ? "yes" : "NO (convs will be slow!)")
+            << "\n";
+        // Формы входа фиксированы -> cuDNN может подобрать самый быстрый алгоритм.
+        at::globalContext().setBenchmarkCuDNN(true);
     }
-    else std::cout << "Training on CPU. (This might take a while)\n";
+    else
+    {
+        std::cout << "Training on CPU. (CUDA NOT available: проверьте сборку LibTorch и CMake-кэш)\n";
+    }
 
     auto entries = loadTrainEntries("dataset/labels.json");
     std::cout << "Loaded " << entries.size() << " entries\n";
 
+    // Сплит тот же, что в eval (по хешу filepath).
     std::vector<size_t> trainIdx, valIdx;
     trainIdx.reserve(entries.size() * 8 / 10);
     valIdx.reserve(entries.size() * 2 / 10);
@@ -357,87 +178,77 @@ static int runTraining()
     auto scheduler = torch::optim::StepLR(optimizer, 10, 0.5);
 
     const int epochs = 30;
-    const int batch_size = 8;
+    const int batch_size = 8; // при запасе видеопамяти можно поднять до 16/32
     float best_val_loss = 1e18f;
 
     std::cout << "Starting training for " << epochs << " epochs...\n\n";
 
     for (int epoch = 1; epoch <= epochs; ++epoch)
     {
+        const auto tEpoch0 = std::chrono::steady_clock::now();
+
         model->train();
-        float running_loss = 0.0f;
+        torch::Tensor runLoss = torch::zeros({}, device); // копим на GPU, без sync
         int n_batches = 0;
+        const int totalBatches = static_cast<int>(
+            (trainIdx.size() + static_cast<size_t>(batch_size) - 1) / static_cast<size_t>(batch_size));
+        auto lastPrint = std::chrono::steady_clock::now();
+        std::cout << "Epoch " << epoch << "/" << epochs << ": "
+            << totalBatches << " батчей по " << batch_size << " файлов" << std::endl;
 
         std::vector<size_t> shuffled = trainIdx;
         std::mt19937 g(epoch);
         std::shuffle(shuffled.begin(), shuffled.end(), g);
 
-        for (size_t i = 0; i < shuffled.size(); i += batch_size)
         {
-            const size_t end = std::min(i + batch_size, shuffled.size());
-
-            std::vector<torch::Tensor> specs;
-            std::vector<std::vector<std::pair<int, float>>> batchObjs;
-            specs.reserve(end - i);
-            batchObjs.reserve(end - i);
-
-            for (size_t j = i; j < end; ++j)
+            BatchPrefetcher pf(entries, shuffled, batch_size, device.is_cuda());
+            Batch batch;
+            while (pf.next(batch))
             {
-                const auto& te = entries[shuffled[j]];
-                specs.push_back(loadWav8Ch("dataset/" + te.file));
-                batchObjs.push_back(te.objects);
+                auto audio = batch.audio.to(device, /*non_blocking=*/true);
+                auto inputs = computeSpectrogram(audio);
+
+                optimizer.zero_grad();
+                auto out = model->forward(inputs);
+                auto loss = hungarianLossBatch(
+                    out.classLogits, out.azimuthSinCos, batch.objs);
+
+                loss.backward();
+                optimizer.step();
+
+                runLoss += loss.detach();
+                ++n_batches;
+
+                // Прогресс: после 1-го батча, затем не реже раза в 10 с,
+                // и на последнем батче. item() (sync с GPU) — только здесь.
+                const auto now = std::chrono::steady_clock::now();
+                const double sinceLast =
+                    std::chrono::duration<double>(now - lastPrint).count();
+                if (n_batches == 1 || n_batches == totalBatches || sinceLast >= 10.0)
+                {
+                    lastPrint = now;
+                    const double elapsed =
+                        std::chrono::duration<double>(now - tEpoch0).count();
+                    const double perBatch = elapsed / n_batches;
+                    const double eta = perBatch * (totalBatches - n_batches);
+                    const float avgSoFar = runLoss.item<float>() / static_cast<float>(n_batches);
+                    char buf[256];
+                    std::snprintf(buf, sizeof(buf),
+                                  "  батч %d/%d | loss %.4f (средн. %.4f) | %.1f с/батч | "
+                                  "прошло %.0f с | до конца эпохи ~%.0f с",
+                                  n_batches, totalBatches, loss.item<float>(), avgSoFar,
+                                  perBatch, elapsed, eta);
+                    std::cout << buf << std::endl;
+                }
             }
-
-            auto audio = torch::stack(specs).to(device);
-            auto inputs = computeSpectrogram(audio);
-            optimizer.zero_grad();
-            auto out = model->forward(inputs);
-
-            auto loss = hungarianLossBatch(
-                out.classLogits, out.azimuthSinCos, batchObjs);
-
-            loss.backward();
-            optimizer.step();
-
-            running_loss += loss.item<float>();
-            ++n_batches;
-
-            if ((i / batch_size) % 5 == 0)
-                std::cout << "  epoch " << epoch
-                    << "  batch " << (i / batch_size + 1)
-                    << "  loss " << loss.item<float>() << "\r"
-                    << std::flush;
         }
 
-        const float avg_train = running_loss / std::max(1, n_batches);
+        const float avg_train = runLoss.item<float>() / std::max(1, n_batches);
 
-        model->eval();
-        float val_loss = 0.0f;
-        int val_batches = 0;
+        std::cout << "  validation: " << valIdx.size() << " файлов..." << std::endl;
+        ValStats vs;
+        const float avg_val = runValidation(model, entries, valIdx, device, batch_size, vs);
 
-        torch::NoGradGuard no_grad;
-        for (size_t i = 0; i < valIdx.size(); i += batch_size)
-        {
-            const size_t end = std::min(i + batch_size, valIdx.size());
-            std::vector<torch::Tensor> specs;
-            std::vector<std::vector<std::pair<int, float>>> batchObjs;
-            for (size_t j = i; j < end; ++j)
-            {
-                const auto& te = entries[valIdx[j]];
-                specs.push_back(loadWav8Ch("dataset/" + te.file));
-                batchObjs.push_back(te.objects);
-            }
-            auto audio = torch::stack(specs).to(device);
-            auto inputs = computeSpectrogram(audio);
-            auto out = model->forward(inputs);
-            auto loss = hungarianLossBatch(
-                out.classLogits, out.azimuthSinCos, batchObjs);
-            val_loss += loss.item<float>();
-            ++val_batches;
-        }
-        const float avg_val = val_loss / std::max(1, val_batches);
-
-        ValStats vs = computeValStats(model, entries, valIdx, device, batch_size);
         const double recall = (vs.trueObjs > 0)
                                   ? 100.0 * vs.matched / vs.trueObjs
                                   : 0.0;
@@ -447,13 +258,21 @@ static int runTraining()
 
         scheduler.step();
 
+        const double secs = std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - tEpoch0).count();
+
+        std::cout.unsetf(std::ios::floatfield);
+        std::cout << std::setprecision(6);
         std::cout << "Epoch [" << epoch << "/" << epochs << "] "
             << "Train Loss: " << avg_train << " | "
             << "Val Loss: " << avg_val << " | "
             << "Recall: " << std::fixed << std::setprecision(1) << recall
             << "% | AzMAE: " << std::fixed << std::setprecision(1)
             << vs.maeDeg << " deg | ConfHeads/file: "
-            << std::fixed << std::setprecision(2) << avgConf;
+            << std::fixed << std::setprecision(2) << avgConf
+            << " | " << std::setprecision(1) << secs << " s"
+            << " | осталось ~" << std::setprecision(0)
+            << secs * (epochs - epoch) / 60.0 << " мин";
 
         if (avg_val < best_val_loss)
         {
@@ -469,10 +288,94 @@ static int runTraining()
     return 0;
 }
 
+// ============================================================
+//  Диагностика:  train.exe --probe [B]
+//  Прогоняет ОДИН маленький батч (B файлов, по умолчанию 1) по этапам
+//  и печатает время каждого. Название этапа печатается ДО его запуска
+//  (с flush) — если процесс встанет, будет видно, на каком этапе.
+// ============================================================
+static int runProbe(int B)
+{
+    using Clock = std::chrono::steady_clock;
+    SetConsoleOutputCP(CP_UTF8);
+    g_lossDebug = true; // внутренние шаги loss будут печататься
+
+    auto ms = [](Clock::time_point t0)
+    {
+        return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    };
+
+    std::cout << "=== PROBE: один батч из " << B << " файл(ов), по этапам ===\n";
+    std::cout << at::get_parallel_info() << std::endl; // потоки, OpenMP, MKL, MKLDNN
+
+    torch::Device device(torch::kCPU);
+    if (torch::cuda::is_available()) device = torch::Device(torch::kCUDA);
+    std::cout << "device: " << (device.is_cuda() ? "CUDA" : "CPU") << std::endl;
+    auto sync = [&]() { if (device.is_cuda()) torch::cuda::synchronize(); };
+
+    auto entries = loadTrainEntries("dataset/labels.json");
+    if (static_cast<int>(entries.size()) < B)
+    {
+        std::cout << "в датасете меньше " << B << " файлов\n";
+        return 1;
+    }
+
+    auto model = std::make_shared<ClassifierNet>();
+    model->to(device);
+    model->train();
+
+    std::cout << "[1] загрузка WAV..." << std::endl;
+    auto t0 = Clock::now();
+    std::vector<torch::Tensor> wavs;
+    std::vector<ObjList> objs;
+    for (int k = 0; k < B; ++k)
+    {
+        wavs.push_back(loadWav8Ch("dataset/" + entries[k].file));
+        objs.push_back(entries[k].objects);
+    }
+    auto audio = torch::stack(wavs).to(device);
+    sync();
+    std::cout << "    готово: " << ms(t0) << " ms, форма " << audio.sizes() << std::endl;
+
+    std::cout << "[2] спектрограмма..." << std::endl;
+    t0 = Clock::now();
+    auto inputs = computeSpectrogram(audio);
+    sync();
+    std::cout << "    готово: " << ms(t0) << " ms, форма " << inputs.sizes() << std::endl;
+
+    std::cout << "[3] forward..." << std::endl;
+    t0 = Clock::now();
+    auto out = model->forward(inputs);
+    sync();
+    std::cout << "    готово: " << ms(t0) << " ms" << std::endl;
+
+    std::cout << "    объектов в файле(ах): ";
+    for (const auto& o : objs) std::cout << o.size() << " ";
+    std::cout << "| выходы сети конечные: классы "
+        << (torch::isfinite(out.classLogits).all().item<bool>() ? "да" : "НЕТ (NaN/Inf!)")
+        << ", азимут "
+        << (torch::isfinite(out.azimuthSinCos).all().item<bool>() ? "да" : "НЕТ (NaN/Inf!)")
+        << std::endl;
+
+    std::cout << "[4] loss..." << std::endl;
+    t0 = Clock::now();
+    auto loss = hungarianLossBatch(out.classLogits, out.azimuthSinCos, objs);
+    sync();
+    std::cout << "    готово: " << ms(t0) << " ms, loss = " << loss.item<float>() << std::endl;
+
+    std::cout << "[5] backward..." << std::endl;
+    t0 = Clock::now();
+    loss.backward();
+    sync();
+    std::cout << "    готово: " << ms(t0) << " ms" << std::endl;
+
+    std::cout << "=== PROBE завершён без зависаний ===" << std::endl;
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     namespace fs = std::filesystem;
-    (void)argc;
     try
     {
         const fs::path exeDir = fs::absolute(argv[0]).parent_path();
@@ -485,6 +388,8 @@ int main(int argc, char** argv)
         else
             std::cerr << "warning: project root not found\n";
         std::cout << "CWD: " << fs::current_path().string() << "\n";
+        if (argc >= 2 && std::string(argv[1]) == "--probe")
+            return runProbe(argc >= 3 ? std::max(1, std::stoi(argv[2])) : 1);
         return runTraining();
     }
     catch (const std::exception& e)
