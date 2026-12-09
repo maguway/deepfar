@@ -1,48 +1,60 @@
 #include "hungarian.h"
 
-#include <algorithm>
-#include <limits>
+#include <cmath>
+#include <vector>
 
 namespace deepfar {
-    // Классический венгерский алгоритм (Kuhn-Munkres) для
-    // прямоугольной матрицы n x m, n >= m.
+    // Венгерский алгоритм (Kuhn-Munkres, вариант с потенциалами) для
+    // прямоугольной матрицы a: n строк («работники», головы модели)
+    // x m столбцов («задачи», объекты), n >= m.
     //
-    // Идея:
-    //   - потенциалы u[i] (для строк), v[j] (для столбцов);
-    //   - паросочетание p[j] = i (столбец j -> строка i) и way[j];
-    //   - для каждой строки запускаем augmenting path (bfs по столбцам);
-    //   - после n итераций p[] содержит назначение.
+    // ВАЖНО. Классический алгоритм с потенциалами рассчитан на «строк <= столбцов»:
+    // он по очереди добавляет СТРОКИ и для каждой ищет свободный СТОЛБЕЦ.
+    // Прежняя версия добавляла n строк при m < n столбцов: на (m+1)-й строке
+    // свободные столбцы кончались, поиск увеличивающего пути не находил
+    // продолжения (delta = INF, j1 = 0) и цикл do..while крутился вечно.
+    // Работала она только при n == m.
     //
-    // Для n >= m: строк больше, чем столбцов, поэтому каждая
-    // итерация добавляет одну строку и пытается назначить её
-    // на свободный столбец через augmenting path.
+    // Поэтому решаем ТРАНСПОНИРОВАННУЮ задачу: строки = задачи (m),
+    // столбцы = работники (n), m <= n. Контракт функции не меняется:
+    // assignment[j] = i — какой работник i назначен на задачу j.
+    // Нечисловые стоимости (NaN/Inf) заменяются большим конечным числом,
+    // а если шаг не может продвинуться, возвращается «нет назначений» (-1)
+    // вместо бесконечного цикла.
     std::vector<int> hungarianSolve(
         const std::vector<std::vector<double> > &a) {
-        const int n = static_cast<int>(a.size());
+        const int n = static_cast<int>(a.size()); // работники
         if (n == 0) return {};
-        const int m = static_cast<int>(a[0].size());
+        const int m = static_cast<int>(a[0].size()); // задачи
         if (m == 0 || n < m) return {};
 
-        const double INF = std::numeric_limits<double>::infinity();
+        const double INF = 1e18;
 
-        std::vector<double> u(n + 1, 0.0), v(m + 1, 0.0);
-        std::vector<int> p(m + 1, 0), way(m + 1, 0);
+        // Транспонированная стоимость: t[r][c] = a[c][r],
+        // r = задача (0..m-1), c = работник (0..n-1).
+        auto cost = [&](int r, int c) {
+            const double v = a[c][r];
+            return std::isfinite(v) ? v : 1e9;
+        };
 
-        for (int i = 1; i <= n; ++i) {
+        std::vector<double> u(m + 1, 0.0), v(n + 1, 0.0);
+        std::vector<int> p(n + 1, 0), way(n + 1, 0);
+
+        for (int i = 1; i <= m; ++i) {
             p[0] = i;
             int j0 = 0;
-            std::vector<double> minv(m + 1, INF);
-            std::vector<char> used(m + 1, false);
+            std::vector<double> minv(n + 1, INF);
+            std::vector<char> used(n + 1, 0);
 
             do {
-                used[j0] = true;
+                used[j0] = 1;
                 const int i0 = p[j0];
                 double delta = INF;
                 int j1 = 0;
 
-                for (int j = 1; j <= m; ++j) {
+                for (int j = 1; j <= n; ++j) {
                     if (used[j]) continue;
-                    const double cur = a[i0 - 1][j - 1] - u[i0] - v[j];
+                    const double cur = cost(i0 - 1, j - 1) - u[i0] - v[j];
                     if (cur < minv[j]) {
                         minv[j] = cur;
                         way[j] = j0;
@@ -53,7 +65,9 @@ namespace deepfar {
                     }
                 }
 
-                for (int j = 0; j <= m; ++j) {
+                if (j1 == 0) return std::vector<int>(m, -1); // защита от зацикливания
+
+                for (int j = 0; j <= n; ++j) {
                     if (used[j]) {
                         u[p[j]] += delta;
                         v[j] -= delta;
@@ -72,11 +86,11 @@ namespace deepfar {
             } while (j0 != 0);
         }
 
-        // p[j] = i (1-based) -> assignment[j-1] = i-1 (0-based).
+        // p[j] = r (1-based задача) для работника j (1-based).
         std::vector<int> assignment(m, -1);
-        for (int j = 1; j <= m; ++j) {
+        for (int j = 1; j <= n; ++j) {
             if (p[j] != 0)
-                assignment[j - 1] = p[j] - 1;
+                assignment[p[j] - 1] = j - 1;
         }
         return assignment;
     }

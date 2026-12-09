@@ -1,3 +1,159 @@
+        scene.generate(ch8, totalSamples, fs, uca);
+        const std::string name = "scene_dolphin.wav";
+        if (writeWavFloat32(name, ch8, static_cast<int>(fs)))
+            std::cout << "  Saved: " << name << "\n";
+        else
+            std::cout << "  FAILED: " << name << "\n";
+    }
+
+    if (useOcean) {
+        SceneParams sp = baseSp;
+        sp.oceanEnabled = true;
+        fillOceanParams(sp.oceanParams);
+        Scene scene;
+        scene.setParams(sp);
+        std::array<std::vector<float>, NUM_CHANNELS> ch8;
+        scene.generate(ch8, totalSamples, fs, uca);
+        const std::string name = "scene_ocean.wav";
+        if (writeWavFloat32(name, ch8, static_cast<int>(fs)))
+            std::cout << "  Saved: " << name << "\n";
+        else
+            std::cout << "  FAILED: " << name << "\n";
+    }
+
+    {
+        SceneParams sp = baseSp;
+        if (useOcean) {
+            sp.oceanEnabled = true;
+            fillOceanParams(sp.oceanParams);
+        }
+        Scene scene;
+        scene.setParams(sp);
+        if (useProp) {
+            auto src = makeProp();
+            src->setAzimuthDeg(azimuth);
+            scene.addSource(std::move(src));
+        }
+        if (useEng) {
+            auto src = makeEng();
+            src->setAzimuthDeg(azimuth);
+            scene.addSource(std::move(src));
+        }
+        if (useDolphin) {
+            auto src = makeDolphin();
+            src->setAzimuthDeg(dolphinAz);
+            scene.addSource(std::move(src));
+        }
+        std::array<std::vector<float>, NUM_CHANNELS> ch8;
+        scene.generate(ch8, totalSamples, fs, uca);
+        const std::string name = "scene_combined.wav";
+        if (writeWavFloat32(name, ch8, static_cast<int>(fs)))
+            std::cout << "  Saved: " << name << "\n";
+        else
+            std::cout << "  FAILED: " << name << "\n";
+
+        std::cout << "\n  Spectrum (combined, channel 0, first 8192 samples):\n";
+        const int FFT_N = std::min(8192, totalSamples);
+        std::vector<float> seg(ch8[0].begin(), ch8[0].begin() + FFT_N);
+        auto spec = amplitudeSpectrum(seg);
+        printSpectrumAscii(spec, fs, FFT_N, 15);
+    }
+
+    std::cout << "\n=== Профили подлодок (10 сек) ===\n";
+    {
+        SceneParams baseSp2;
+        baseSp2.soundSpeed = SOUND_SPEED_WATER;
+        baseSp2.receiverSnrDb = recvSnr;
+        baseSp2.noiseSeed = 42;
+        baseSp2.oceanEnabled = false;
+
+        DatasetParams dp;
+        dp.sampleRate = fs;
+        dp.outputDir = ".";
+        dp.masterSeed = 20260924;
+        dp.receiverSnrDb = recvSnr;
+        dp.azimuthDeg = azimuth;
+
+        DatasetSelection sel;
+        DatasetGenerator gen(uca, dp, sel);
+        const int n = gen.generateSingleProfiles(
+            baseSp2, 10, azimuth, dolphinAz, useDolphin, mixOcean);
+        std::cout << "  Created: " << n << " file(s).\n";
+    }
+
+    std::cout << "\n";
+}
+
+static void generateSingleFiles(const UcaGeometry &uca, float fs) {
+    runCustomScene(uca, fs);
+}
+
+// ------------------------------------------------------------
+//  ТЕСТОВЫЙ РЕЖИМ: свист дельфина (моно). Не меняется.
+// ------------------------------------------------------------
+static void generateWhistleTest(float fs) {
+    std::cout << "\n=== ТЕСТ: свист дельфина (моно) ===\n";
+    std::cout << "  Модель: DolphinWhistleTest\n";
+    std::cout << "  Длительность: 5 сек\n";
+    std::cout << "  Частота дискретизации: " << fs << " Гц\n";
+    std::cout << "  Формат: моно, 32-bit float\n\n";
+
+    DolphinWhistleTestParams p;
+    p.fs = fs;
+    p.durationSec = 5.0f;
+    p.seed = 77777;
+
+    DolphinWhistleTest gen(p);
+
+    const int totalSamples = static_cast<int>(fs * p.durationSec);
+    std::vector<float> buffer(totalSamples, 0.0f);
+    gen.generate(buffer.data(), totalSamples);
+
+    UcaGeometry uca(NUM_CHANNELS, UCA_RADIUS_M);
+    Propagation::Params pp;
+    pp.azimuthDeg = SCENE_AZIMUTH_DEG;
+    pp.soundSpeed = SOUND_SPEED_WATER;
+    pp.receiverSnrDb = SCENE_RECEIVER_SNR_DB;
+    pp.noiseSeed = 42;
+
+    Propagation prop(pp);
+    std::array<std::vector<float>, NUM_CHANNELS> ch8;
+    prop.propagate(buffer, totalSamples, fs, uca, ch8);
+
+    const std::string name = "whistle_test_8ch.wav";
+    if (writeWavFloat32(name, ch8, static_cast<int>(fs)))
+        std::cout << "  Saved: " << name << " (8 ch)\n";
+    else
+        std::cout << "  FAILED: " << name << "\n";
+
+    std::cout << "  Прогоните " << name << " через sound_digit и пришлите отчёт.\n\n";
+}
+
+// ------------------------------------------------------------
+//  Режим "2" — пакетный датасет (Multi).
+//
+//  Вопросы:
+//    - 5 профилей подлодок? (y/n)
+//    - Dolphin? (y/n)
+//    - SNR приёмника (dB)
+//    - файлов на класс (по умолчанию 10)
+//
+//  НЕ спрашиваем: uniformAzimuth, конкретный азимут, dolphinAz,
+//  mixWithOcean, dolphinInProfiles, OceanNoise. Всё это в Multi
+//  либо всегда (океан), либо всегда случайно (азимуты 0..360).
+// ------------------------------------------------------------
+static void generateDataset(const UcaGeometry &uca, float fs) {
+    std::cout << "\n=== Генерация датасета (Multi) ===\n";
+
+    DatasetSelection sel;
+    sel.ocean = true; // для совместимости поля; океан всегда
+
+    while (true) {
+        int r = askYesNo("Генерировать 5 профилей подлодок?");
+        if (r < 0) return;
+        sel.profiles = (r == 1);
+
+        r = askYesNo("Генерировать Dolphin?            ");
         if (r < 0) return;
         sel.dolphin = (r == 1);
 
@@ -1122,118 +1278,3 @@ namespace hydro
         // ------------------------------------------------------------
         //  Один слой: полосовой шум × огибающая, СРАЗУ по 8 каналам.
         //
-        //  Ключевые механизмы стерео:
-        //   1. Общий band — «скелет» волны, один на все каналы.
-        //   2. Направленность g(θ, φ_ch) = 0.5 + 0.5*cos(θ - φ_ch):
-        //      ближний к азимуту канал громче, дальний — тише.
-        //      При θ(t) амплитуда «перетекает» между каналами.
-        //   3. Субдискретная задержка: линейная интерполяция band.
-        //   4. Малый независимый шум приёмника на каждый канал.
-        // ------------------------------------------------------------
-        void renderLayer(std::array<std::vector<float>, NUM_CHANNELS>& out,
-                         int numSamples,
-                         float fs,
-                         const OceanNoise::Wave& w,
-                         const UcaGeometry& uca,
-                         float soundSpeed,
-                         float fLow, float fHigh,
-                         float tAttack, float tDecay,
-                         float tDelay,
-                         float amp,
-                         std::mt19937& rng)
-        {
-            if (w.lengthSamples <= 0) return;
-
-            const float fc = std::sqrt(fLow * fHigh);
-            const float bw = (fHigh - fLow);
-            const float Q = (bw > 1.0f) ? (fc / bw) : 1.0f;
-            const float invFs = 1.0f / fs;
-            const int delaySamples = static_cast<int>(tDelay * fs);
-
-            std::normal_distribution<float> gauss(0.0f, 1.0f);
-
-            // SVF для общего band.
-            SVF svfMain;
-            svfMain.set(fs, fc, Q);
-
-            // SVF для шума приёмника — по одному на канал.
-            SVF svfNoise[NUM_CHANNELS];
-            for (int ch = 0; ch < NUM_CHANNELS; ++ch)
-                svfNoise[ch].set(fs, fc, Q);
-
-            const bool spatial = (w.azimuthDeg >= 0.0f);
-            const float az0 = w.azimuthDeg;
-            const float invC = 1.0f / soundSpeed;
-
-            // φ каналов.
-            float phi[NUM_CHANNELS];
-            for (int ch = 0; ch < NUM_CHANNELS; ++ch)
-                phi[ch] = TWO_PI_F * ch / NUM_CHANNELS;
-
-            // Кольцевой буфер последних значений band для интерполяции.
-            // Размер — с запасом: макс. задержка = 2R/c * fs < 10 отсч.
-            constexpr int HIST = 32;
-            float bandHist[HIST] = {0.0f};
-            int histPos = 0;
-
-            constexpr float RECEIVER_NOISE_MIX = 0.20f;
-
-            for (int k = 0; k < w.lengthSamples; ++k)
-            {
-                const int idx = w.sampleIndex + k;
-                if (idx < 0 || idx >= numSamples) continue;
-
-                const float tEnv = static_cast<float>(k - delaySamples) * invFs;
-                const float env = envelope(tEnv, tAttack, tDecay);
-
-                // --- Общий band (генерируем всегда, даже если env=0) ---
-                const float white = gauss(rng);
-                const float band = svfMain.processBP(white);
-
-                // Пишем в кольцевой буфер.
-                bandHist[histPos] = band;
-                histPos = (histPos + 1) % HIST;
-
-                // Прогрев шума приёмника (нужен всегда, чтобы не было щелчка).
-                float noiseBand[NUM_CHANNELS];
-                for (int ch = 0; ch < NUM_CHANNELS; ++ch)
-                {
-                    const float wn = gauss(rng);
-                    noiseBand[ch] = svfNoise[ch].processBP(wn);
-                }
-
-                if (env <= 0.0f) continue;
-
-                const float tLocal = static_cast<float>(k) * invFs;
-
-                if (spatial)
-                {
-                    // θ(t) — плавающий азимут.
-                    const float azNow = az0 + w.azSweepDeg *
-                        std::sin(TWO_PI_F * w.azSweepHz * tLocal + w.azSweepPhase);
-                    const float theta = deg2rad(azNow);
-
-                    for (int ch = 0; ch < NUM_CHANNELS; ++ch)
-                    {
-                        // --- Направленность: ближний к θ канал громче ---
-                        // g = 0.5 + 0.5*cos(θ - φ_ch) ∈ [0, 1]
-                        const float gDir = 0.5f + 0.5f *
-                            std::cos(theta - phi[ch]);
-
-                        // --- Субдискретная задержка ---
-                        // Сколько отсчётов назад «смотрит» этот канал.
-                        const float dS = (-uca.radius() *
-                            std::cos(theta - phi[ch]) * invC) * fs;
-
-                        // Задержка — обычно маленькая (0..10 отсч.),
-                        // может быть отрицательной (опережение).
-                        // Разложим на целую и дробную часть.
-                        int dInt = static_cast<int>(std::floor(dS));
-                        float dFrac = dS - static_cast<float>(dInt);
-
-                        // Ограничиваем, чтобы не выйти за HIST.
-                        if (dInt > HIST - 2) dInt = HIST - 2;
-                        if (dInt < -1) dInt = -1;
-
-                        // Смотрим в кольцевой буфер назад на dInt отсчётов.
-                        // histPos указывает на «следующую свободную» ячейку,

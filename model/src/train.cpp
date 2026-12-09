@@ -28,6 +28,8 @@ struct ValStats
     int matched = 0;
     double maeDeg = 0.0;
     int confidentHeads = 0;
+    int assigned = 0; // объектов, которым назначена голова
+    int argmaxOk = 0; // из них — голова с верным argmax-классом (шанс ~17%)
 };
 
 static float runValidation(
@@ -116,6 +118,8 @@ static float runValidation(
                 int bestC = 0;
                 for (int c = 1; c < NUM_CLASSES; ++c)
                     if (hp[c] > hp[bestC]) bestC = c;
+                ++st.assigned;
+                if (bestC == objs[b][j].first) ++st.argmaxOk;
                 if (bestC != objs[b][j].first || hp[bestC] <= 0.5f) continue;
                 ++st.matched;
                 const float s = ap[(b * MAX_OBJECTS_PER_FILE + h) * 2 + 0];
@@ -255,6 +259,9 @@ static int runTraining()
         const double avgConf = valIdx.empty()
                                    ? 0.0
                                    : double(vs.confidentHeads) / valIdx.size();
+        const double clsAcc = (vs.assigned > 0)
+                                  ? 100.0 * vs.argmaxOk / vs.assigned
+                                  : 0.0;
 
         scheduler.step();
 
@@ -270,6 +277,7 @@ static int runTraining()
             << "% | AzMAE: " << std::fixed << std::setprecision(1)
             << vs.maeDeg << " deg | ConfHeads/file: "
             << std::fixed << std::setprecision(2) << avgConf
+            << " | ClsAcc: " << std::setprecision(1) << clsAcc << "%"
             << " | " << std::setprecision(1) << secs << " s"
             << " | осталось ~" << std::setprecision(0)
             << secs * (epochs - epoch) / 60.0 << " мин";
@@ -283,6 +291,8 @@ static int runTraining()
         std::cout << "\n";
     }
 
+    std::cout.unsetf(std::ios::floatfield);
+    std::cout << std::setprecision(6);
     std::cout << "\nTraining complete! Best Val Loss: " << best_val_loss << "\n";
     std::cout << "Model saved to: deepfar_model.pt\n";
     return 0;

@@ -1,3 +1,131 @@
+
+        for (int i = 0; i < n; ++i) {
+            GeneratedObject o;
+            o.className = allowed[classDist(rng)];
+            o.azimuthDeg = azDist(rng);
+            objs.push_back(std::move(o));
+        }
+        return objs;
+    }
+
+    // ------------------------------------------------------------
+    //  Папка для файла по его objects.
+    //    - есть подлодки → папка ПЕРВОГО профиля подлодки;
+    //    - только дельфины → "Dolphin";
+    //    - пусто → "OceanNoise".
+    // ------------------------------------------------------------
+    std::string DatasetGenerator::folderForObjects(
+        const std::vector<GeneratedObject> &objects) {
+        for (const auto &o: objects) {
+            if (o.className != "Dolphin")
+                return o.className; // первый профиль подлодки
+        }
+        if (!objects.empty())
+            return "Dolphin";
+        return "OceanNoise";
+    }
+
+    // ------------------------------------------------------------
+    //  Сгенерировать ОДИН файл: объекты + океан (всегда).
+    //  Возвращает true при успехе.
+    // ------------------------------------------------------------
+    bool DatasetGenerator::generateOneFile(
+        const std::string &wavPath,
+        int numSamples,
+        std::vector<GeneratedObject> &objects,
+        std::mt19937 &rng) const {
+        // objects уже заполнены вызывающей стороной (sampleObjects).
+        SceneParams sp;
+        sp.soundSpeed = SOUND_SPEED_WATER;
+        sp.receiverSnrDb = p_.receiverSnrDb;
+        sp.noiseSeed = static_cast<uint32_t>(rng());
+
+        fillOceanDefaults(sp.oceanParams);
+        sp.oceanEnabled = true;
+        sp.oceanParams.level = ds::OCEAN_LEVEL_MIN +
+                               (ds::OCEAN_LEVEL_MAX - ds::OCEAN_LEVEL_MIN) *
+                               std::uniform_real_distribution<float>(0.0f, 1.0f)(rng);
+        sp.oceanParams.seed = static_cast<uint32_t>(rng());
+
+        Scene scene;
+        scene.setParams(sp);
+
+        for (const auto &o: objects) {
+            auto src = makeSource(o.className, rng);
+            if (!src) continue;
+            src->setAzimuthDeg(o.azimuthDeg);
+            scene.addSource(std::move(src));
+        }
+
+        std::array<std::vector<float>, NUM_CHANNELS> channels8;
+        scene.generate(channels8, numSamples, p_.sampleRate, uca_);
+
+        return writeWavFloat32(wavPath, channels8,
+                               static_cast<int>(p_.sampleRate));
+    }
+
+    // ------------------------------------------------------------
+    //  Основная функция Multi-генерации.
+    //
+    //  Всего файлов = filesPerClass × (число РАЗРЕШЁННЫХ классов).
+    //  Разрешённые классы: 5 профилей (если sel_.profiles) +
+    //  Dolphin (если sel_.dolphin). OceanNoise отдельно не считаем —
+    //  файлы «только океан» появляются естественно (sampleObjects
+    //  вернул пусто) и падают в папку OceanNoise.
+    // ------------------------------------------------------------
+    int DatasetGenerator::generate() {
+        int nClasses = 0;
+        if (sel_.profiles) nClasses += static_cast<int>(g_vesselProfiles.size());
+        if (sel_.dolphin) nClasses += 1;
+        if (nClasses <= 0) {
+            std::cerr << "generate: no classes selected (profiles/dolphin off)\n";
+            return 0;
+        }
+
+        const int totalFiles = p_.filesPerClass * nClasses;
+
+        std::cout << "\n=== Dataset generation (Multi) ===\n";
+        std::cout << "  classes:         " << nClasses
+                << " (profiles=" << sel_.profiles
+                << ", dolphin=" << sel_.dolphin << ")\n";
+        std::cout << "  files per class: " << p_.filesPerClass << "\n";
+        std::cout << "  total files:     " << totalFiles << "\n";
+        std::cout << "  max objects/file:" << MAX_OBJECTS_PER_FILE << "\n";
+        std::cout << "  duration:        " << p_.durationSec << " s\n";
+        std::cout << "  sample rate:     " << p_.sampleRate << " Hz\n";
+        std::cout << "  ocean:           ALWAYS ON\n";
+        std::cout << "  output dir:      " << p_.outputDir << "\n\n";
+
+        fs::create_directories(p_.outputDir);
+
+        std::mt19937 rng(p_.masterSeed);
+        const int numSamples = static_cast<int>(p_.sampleRate) * p_.durationSec;
+
+        std::vector<std::pair<std::string,
+            std::vector<GeneratedObject> > > entries;
+        entries.reserve(static_cast<size_t>(totalFiles));
+
+        int created = 0;
+        for (int i = 0; i < totalFiles; ++i) {
+            std::vector<GeneratedObject> objects = sampleObjects(rng);
+            const std::string folder = folderForObjects(objects);
+            const fs::path dir = fs::path(p_.outputDir) / folder;
+            fs::create_directories(dir);
+            const fs::path wavPath = dir / makeFileName(i + 1, ".wav");
+
+            if (!generateOneFile(wavPath.string(), numSamples, objects, rng)) {
+                std::cerr << "  [FAIL] " << wavPath << "\n";
+                continue;
+            }
+
+            std::cout << "  [" << (i + 1) << "/" << totalFiles << "] "
+                    << folder << "/" << wavPath.filename().string()
+                    << "  objects=" << objects.size();
+            for (const auto &o: objects) {
+                std::cout << "  (" << o.className
+                        << " @ " << std::fixed << std::setprecision(1)
+                        << o.azimuthDeg << "\u00b0)";
+            }
             std::cout << "\n";
 
             entries.emplace_back(wavPath.string(), std::move(objects));

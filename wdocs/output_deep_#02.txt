@@ -839,17 +839,42 @@ int main(int argc, char **argv) {
 
 namespace deepfar
 {
+    // ============================================================
+    //  Признаки для сети. Для каждого кадра STFT и частотного бина:
+    //
+    //    каналы [0 .. CH-1]          log|S_c|                 амплитуда каждого канала
+    //    каналы [CH .. 2*CH-2]       cos( arg(S_c * conj(S_0)) )   разность фаз канал c / канал 0
+    //    каналы [2*CH-1 .. 3*CH-3]   sin( arg(S_c * conj(S_0)) )
+    //
+    //  При CH = 8: 8 + 7 + 7 = 22 канала (net.cpp: kInputChannels).
+    //
+    //  ЗАЧЕМ ФАЗЫ. Симулятор (propagation.cpp) разносит источник по каналам
+    //  ЧИСТОЙ задержкой: s_i(t) = s(t - dt_i), dt_i = -R*cos(theta - phi_i)/c.
+    //  Амплитуды каналов одинаковы, задержка не превышает 2R/c ~ 0.67 мс
+    //  (~7 отсчётов при 22050 Гц). Такой сдвиг почти не меняет |STFT| в окне
+    //  2048 отсчётов, поэтому по одним модулям азимут восстановить нельзя.
+    //  Он целиком закодирован в разности фаз между каналами:
+    //      arg(S_c * conj(S_0)) = -2*pi*f*(dt_c - dt_0).
+    //
+    //  Фазу считаем ОТНОСИТЕЛЬНО канала 0: так исчезает неизвестная начальная
+    //  фаза источника, остаётся только зависимость от азимута. Берём cos и sin,
+    //  а не сам угол: нет скачка на границе +-pi.
+    //
+    //  Размер выхода: [B, 22, 744, nFrames] (или [22, 744, nFrames] без батча).
+    // ============================================================
     torch::Tensor computeSpectrogram(const torch::Tensor& audio)
     {
-        const int64_t n_fft = 2048;
-        const int64_t hop = 512;
-        const int64_t pad = n_fft / 2;
+        using torch::indexing::Slice;
+
+        constexpr int64_t n_fft = 2048;
+        constexpr int64_t hop = 512;
+        constexpr int64_t pad = n_fft / 2;
+        constexpr int64_t kFreqBins = 744; // ~8 кГц при fs = 22050
 
         torch::Tensor a = audio;
         bool hadBatch = (a.dim() == 3);
         if (!hadBatch) a = a.unsqueeze(0);
 
-        const int64_t B = a.size(0);
         const int64_t CH = a.size(1);
 
         auto opts = torch::TensorOptions().dtype(a.dtype()).device(a.device());
@@ -863,26 +888,30 @@ namespace deepfar
         // Нарезаем на фреймы: [B, CH, nFrames, n_fft]
         auto frames = aPad.unfold(2, n_fft, hop) * window;
 
-        // rfft по последней оси: [B, CH, nFrames, F] complex
+        // rfft по последней оси: [B, CH, nFrames, 1025] complex.
         auto spec = torch::fft::rfft(frames, /*n=*/n_fft, /*dim=*/-1,
                                      /*norm=*/"backward");
-        auto mag = spec.abs();
 
-        // [B, CH, nFrames, F] -> [B, CH, F, nFrames]
-        mag = mag.transpose(2, 3).contiguous();
+        // Нужны только первые 744 бина — режем сразу, дальше работы меньше.
+        spec = spec.index({Slice(), Slice(), Slice(), Slice(0, kFreqBins)});
 
-        mag = torch::log(mag + 1e-6f);
+        // --- Амплитуда: log|S_c| ---
+        auto logMag = torch::log(spec.abs() + 1e-6f); // [B, CH, T, F]
 
-        // Обрезаем частоты до 744.
-        mag = mag.index({
-            torch::indexing::Slice(),
-            torch::indexing::Slice(),
-            torch::indexing::Slice(0, 744),
-            torch::indexing::Slice()
-        });
+        // --- Разности фаз относительно канала 0 (cos / sin) ---
+        auto ref = spec.index({Slice(), Slice(0, 1)}); // [B, 1,    T, F]
+        auto others = spec.index({Slice(), Slice(1, CH)}); // [B, CH-1, T, F]
+        auto cross = others * torch::conj(ref); // [B, CH-1, T, F]
+        auto crossMag = cross.abs().clamp_min(1e-12);
+        auto cosD = torch::real(cross) / crossMag;
+        auto sinD = torch::imag(cross) / crossMag;
 
-        if (!hadBatch) mag = mag.squeeze(0);
-        return mag.contiguous();
+        // [B, CH + 2*(CH-1), T, F] -> [B, C, F, T]
+        auto feat = torch::cat({logMag, cosD, sinD}, 1);
+        feat = feat.transpose(2, 3).contiguous();
+
+        if (!hadBatch) feat = feat.squeeze(0);
+        return feat;
     }
 } // namespace deepfar
 
@@ -893,49 +922,61 @@ namespace deepfar
 // files\deepfar\model\src\hungarian.cpp
 #include "hungarian.h"
 
-#include <algorithm>
-#include <limits>
+#include <cmath>
+#include <vector>
 
 namespace deepfar {
-    // Классический венгерский алгоритм (Kuhn-Munkres) для
-    // прямоугольной матрицы n x m, n >= m.
+    // Венгерский алгоритм (Kuhn-Munkres, вариант с потенциалами) для
+    // прямоугольной матрицы a: n строк («работники», головы модели)
+    // x m столбцов («задачи», объекты), n >= m.
     //
-    // Идея:
-    //   - потенциалы u[i] (для строк), v[j] (для столбцов);
-    //   - паросочетание p[j] = i (столбец j -> строка i) и way[j];
-    //   - для каждой строки запускаем augmenting path (bfs по столбцам);
-    //   - после n итераций p[] содержит назначение.
+    // ВАЖНО. Классический алгоритм с потенциалами рассчитан на «строк <= столбцов»:
+    // он по очереди добавляет СТРОКИ и для каждой ищет свободный СТОЛБЕЦ.
+    // Прежняя версия добавляла n строк при m < n столбцов: на (m+1)-й строке
+    // свободные столбцы кончались, поиск увеличивающего пути не находил
+    // продолжения (delta = INF, j1 = 0) и цикл do..while крутился вечно.
+    // Работала она только при n == m.
     //
-    // Для n >= m: строк больше, чем столбцов, поэтому каждая
-    // итерация добавляет одну строку и пытается назначить её
-    // на свободный столбец через augmenting path.
+    // Поэтому решаем ТРАНСПОНИРОВАННУЮ задачу: строки = задачи (m),
+    // столбцы = работники (n), m <= n. Контракт функции не меняется:
+    // assignment[j] = i — какой работник i назначен на задачу j.
+    // Нечисловые стоимости (NaN/Inf) заменяются большим конечным числом,
+    // а если шаг не может продвинуться, возвращается «нет назначений» (-1)
+    // вместо бесконечного цикла.
     std::vector<int> hungarianSolve(
         const std::vector<std::vector<double> > &a) {
-        const int n = static_cast<int>(a.size());
+        const int n = static_cast<int>(a.size()); // работники
         if (n == 0) return {};
-        const int m = static_cast<int>(a[0].size());
+        const int m = static_cast<int>(a[0].size()); // задачи
         if (m == 0 || n < m) return {};
 
-        const double INF = std::numeric_limits<double>::infinity();
+        const double INF = 1e18;
 
-        std::vector<double> u(n + 1, 0.0), v(m + 1, 0.0);
-        std::vector<int> p(m + 1, 0), way(m + 1, 0);
+        // Транспонированная стоимость: t[r][c] = a[c][r],
+        // r = задача (0..m-1), c = работник (0..n-1).
+        auto cost = [&](int r, int c) {
+            const double v = a[c][r];
+            return std::isfinite(v) ? v : 1e9;
+        };
 
-        for (int i = 1; i <= n; ++i) {
+        std::vector<double> u(m + 1, 0.0), v(n + 1, 0.0);
+        std::vector<int> p(n + 1, 0), way(n + 1, 0);
+
+        for (int i = 1; i <= m; ++i) {
             p[0] = i;
             int j0 = 0;
-            std::vector<double> minv(m + 1, INF);
-            std::vector<char> used(m + 1, false);
+            std::vector<double> minv(n + 1, INF);
+            std::vector<char> used(n + 1, 0);
 
             do {
-                used[j0] = true;
+                used[j0] = 1;
                 const int i0 = p[j0];
                 double delta = INF;
                 int j1 = 0;
 
-                for (int j = 1; j <= m; ++j) {
+                for (int j = 1; j <= n; ++j) {
                     if (used[j]) continue;
-                    const double cur = a[i0 - 1][j - 1] - u[i0] - v[j];
+                    const double cur = cost(i0 - 1, j - 1) - u[i0] - v[j];
                     if (cur < minv[j]) {
                         minv[j] = cur;
                         way[j] = j0;
@@ -946,7 +987,9 @@ namespace deepfar {
                     }
                 }
 
-                for (int j = 0; j <= m; ++j) {
+                if (j1 == 0) return std::vector<int>(m, -1); // защита от зацикливания
+
+                for (int j = 0; j <= n; ++j) {
                     if (used[j]) {
                         u[p[j]] += delta;
                         v[j] -= delta;
@@ -965,11 +1008,11 @@ namespace deepfar {
             } while (j0 != 0);
         }
 
-        // p[j] = i (1-based) -> assignment[j-1] = i-1 (0-based).
+        // p[j] = r (1-based задача) для работника j (1-based).
         std::vector<int> assignment(m, -1);
-        for (int j = 1; j <= m; ++j) {
+        for (int j = 1; j <= n; ++j) {
             if (p[j] != 0)
-                assignment[j - 1] = p[j] - 1;
+                assignment[p[j] - 1] = j - 1;
         }
         return assignment;
     }
@@ -984,13 +1027,30 @@ namespace deepfar {
 
 namespace deepfar
 {
+    // ============================================================
+    //  Число входных каналов ДОЛЖНО совпадать с тем, что возвращает
+    //  computeSpectrogram (features.cpp):
+    //    8 (log|S|) + 7 (cos dphi) + 7 (sin dphi) = 22.
+    // ============================================================
+    static constexpr int kInputChannels = 22;
+
+    // Глобальное усреднение + глобальный максимум.
+    //
+    // Среднее по всей карте «размывает» события, редкие во времени
+    // (свист дельфина: 3–5 фраз по 0.4–0.9 с в файле на 5 с), поэтому
+    // добавляем глобальный максимум: он реагирует на сам факт события.
+    // Поставьте false, чтобы вернуть прежнее поведение (только среднее) —
+    // удобно для сравнения «с / без» при обучении.
+    static constexpr bool kUseMaxPool = true;
+    static constexpr int kFeatDim = kUseMaxPool ? 256 : 128;
+
     ClassifierNet::ClassifierNet()
     {
-        conv1 = torch::nn::Conv2d(torch::nn::Conv2dOptions(8, 32, 3).padding(1));
+        conv1 = torch::nn::Conv2d(torch::nn::Conv2dOptions(kInputChannels, 32, 3).padding(1));
         conv2 = torch::nn::Conv2d(torch::nn::Conv2dOptions(32, 64, 3).padding(1));
         conv3 = torch::nn::Conv2d(torch::nn::Conv2dOptions(64, 128, 3).padding(1));
-        classifier = torch::nn::Linear(128, MAX_OBJECTS_PER_FILE * NUM_CLASSES);
-        azimuthHead = torch::nn::Linear(128, MAX_OBJECTS_PER_FILE * 2);
+        classifier = torch::nn::Linear(kFeatDim, MAX_OBJECTS_PER_FILE * NUM_CLASSES);
+        azimuthHead = torch::nn::Linear(kFeatDim, MAX_OBJECTS_PER_FILE * 2);
 
         register_module("conv1", conv1);
         register_module("conv2", conv2);
@@ -1010,13 +1070,22 @@ namespace deepfar
         x = torch::relu(conv3->forward(x));
         x = torch::max_pool2d(x, 2);
 
-        x = x.mean(3).mean(2); // GAP (два mean по одной оси — быстро на CUDA)
+        // Глобальное усреднение (два mean по одной оси — быстро на CUDA).
+        torch::Tensor feat = x.mean(3).mean(2); // [B, 128]
+
+        if (kUseMaxPool)
+        {
+            // Глобальный максимум по частоте и времени.
+            auto mx = std::get<0>(x.max(3)); // [B, 128, H]
+            mx = std::get<0>(mx.max(2)); // [B, 128]
+            feat = torch::cat({feat, mx}, 1); // [B, 256]
+        }
 
         NetOutput out;
-        out.classLogits = classifier->forward(x)
-                                    .view({x.size(0), MAX_OBJECTS_PER_FILE, NUM_CLASSES});
-        out.azimuthSinCos = azimuthHead->forward(x)
-                                       .view({x.size(0), MAX_OBJECTS_PER_FILE, 2});
+        out.classLogits = classifier->forward(feat)
+                                    .view({feat.size(0), MAX_OBJECTS_PER_FILE, NUM_CLASSES});
+        out.azimuthSinCos = azimuthHead->forward(feat)
+                                       .view({feat.size(0), MAX_OBJECTS_PER_FILE, 2});
         return out;
     }
 } // namespace deepfar
@@ -1233,147 +1302,3 @@ static std::vector<std::vector<ObjList>> makeObjectSets(int nSets, int B, std::m
     for (auto& set : sets)
     {
         set.resize(B);
-        for (auto& o : set)
-        {
-            const int k = kd(rng);
-            for (int i = 0; i < k; ++i) o.emplace_back(cd(rng), ad(rng));
-        }
-    }
-    return sets;
-}
-
-// ------------------------------------------------------------
-//  [1] Чистое время GPU на шаг обучения.
-// ------------------------------------------------------------
-static double benchGpuCompute(torch::Device dev, int B)
-{
-    auto model = std::make_shared<ClassifierNet>();
-    model->to(dev);
-    model->train();
-    torch::optim::Adam opt(model->parameters(), torch::optim::AdamOptions(1e-3));
-
-    auto opts = torch::TensorOptions().dtype(torch::kFloat32).device(dev);
-    auto audio = torch::randn({B, 8, 110250}, opts); // 5 с @ 22050 Гц
-
-    const int warm = 3, iters = 10;
-    double tSpec = 0, tFwd = 0, tBwd = 0;
-
-    for (int it = 0; it < warm + iters; ++it)
-    {
-        syncGpu();
-        auto t0 = Clock::now();
-        auto spec = computeSpectrogram(audio);
-        syncGpu();
-        const double a = msSince(t0);
-
-        t0 = Clock::now();
-        opt.zero_grad();
-        auto out = model->forward(spec);
-        auto loss = out.classLogits.mean() + out.azimuthSinCos.mean();
-        syncGpu();
-        const double b = msSince(t0);
-
-        t0 = Clock::now();
-        loss.backward();
-        opt.step();
-        syncGpu();
-        const double c = msSince(t0);
-
-        if (it >= warm)
-        {
-            tSpec += a;
-            tFwd += b;
-            tBwd += c;
-        }
-    }
-    tSpec /= iters;
-    tFwd /= iters;
-    tBwd /= iters;
-
-    std::cout << std::fixed << std::setprecision(1);
-    std::cout << "  спектрограмма (GPU):      " << std::setw(8) << tSpec << " ms\n";
-    std::cout << "  forward:                  " << std::setw(8) << tFwd << " ms\n";
-    std::cout << "  backward + Adam step:     " << std::setw(8) << tBwd << " ms\n";
-    std::cout << "  ИТОГО чистый шаг GPU:     " << std::setw(8) << (tSpec + tFwd + tBwd)
-        << " ms   <- быстрее GPU считать не может\n";
-    return tSpec + tFwd + tBwd;
-}
-
-// ------------------------------------------------------------
-//  [2] loss: время и проверка эквивалентности.
-// ------------------------------------------------------------
-using LossFn = std::function<torch::Tensor(const torch::Tensor&, const torch::Tensor&,
-                                           const std::vector<ObjList>&)>;
-
-static double benchLoss(const LossFn& fn,
-                        const torch::Tensor& logits,
-                        const torch::Tensor& az,
-                        const std::vector<std::vector<ObjList>>& sets,
-                        int iters)
-{
-    for (int i = 0; i < 3; ++i)
-    {
-        auto l = fn(logits, az, sets[i % sets.size()]);
-        l.backward();
-    }
-    syncGpu();
-    auto t0 = Clock::now();
-    for (int i = 0; i < iters; ++i)
-    {
-        auto l = fn(logits, az, sets[i % sets.size()]);
-        l.backward();
-    }
-    syncGpu();
-    return msSince(t0) / iters;
-}
-
-struct LossBenchResult
-{
-    double oldMs = 0.0;
-    double newMs = 0.0;
-};
-
-static LossBenchResult benchLossSection(torch::Device dev, int B)
-{
-    std::mt19937 rng(123);
-    const auto sets = makeObjectSets(8, B, rng);
-
-    auto optsF = torch::TensorOptions().dtype(torch::kFloat32).device(dev);
-    auto lg0 = torch::randn({B, MAX_OBJECTS_PER_FILE, NUM_CLASSES}, optsF);
-    auto az0 = torch::randn({B, MAX_OBJECTS_PER_FILE, 2}, optsF);
-
-    // --- Проверка корректности ---
-    auto leaf = [](const torch::Tensor& t)
-    {
-        auto x = t.detach().clone();
-        x.set_requires_grad(true);
-        return x;
-    };
-
-    auto l1 = leaf(lg0), a1 = leaf(az0);
-    auto l2 = leaf(lg0), a2 = leaf(az0);
-    auto l3 = leaf(lg0), a3 = leaf(az0);
-
-    auto lossBug = hungarianLossLegacy(l1, a1, sets[0], false);
-    auto lossFix = hungarianLossLegacy(l2, a2, sets[0], true);
-    auto lossNew = hungarianLossBatch(l3, a3, sets[0]);
-    lossFix.backward();
-    lossNew.backward();
-
-    const float vBug = lossBug.item<float>();
-    const float vFix = lossFix.item<float>();
-    const float vNew = lossNew.item<float>();
-    const float dGrad = std::max(
-        (l2.grad() - l3.grad()).abs().max().item<float>(),
-        (a2.grad() - a3.grad()).abs().max().item<float>());
-
-    std::cout << std::fixed << std::setprecision(6);
-    std::cout << "  значения loss на одних и тех же данных:\n";
-    std::cout << "    старый (как был, с багом нормировки): " << vBug << "\n";
-    std::cout << "    старый (исправл. нормировка по файлу и азимута): " << vFix << "\n";
-    std::cout << "    НОВЫЙ (векторизованный):               " << vNew << "\n";
-    std::cout << "    |исправленный старый - новый|          = "
-        << std::scientific << std::setprecision(2) << std::fabs(vFix - vNew)
-        << ",  max|Δ градиента| = " << dGrad << "\n";
-    const bool same = std::fabs(vFix - vNew) < 1e-4f && dGrad < 1e-4f;
-    std::cout << "    -> " << (same

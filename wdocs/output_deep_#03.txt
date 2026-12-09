@@ -1,3 +1,147 @@
+        for (auto& o : set)
+        {
+            const int k = kd(rng);
+            for (int i = 0; i < k; ++i) o.emplace_back(cd(rng), ad(rng));
+        }
+    }
+    return sets;
+}
+
+// ------------------------------------------------------------
+//  [1] Чистое время GPU на шаг обучения.
+// ------------------------------------------------------------
+static double benchGpuCompute(torch::Device dev, int B)
+{
+    auto model = std::make_shared<ClassifierNet>();
+    model->to(dev);
+    model->train();
+    torch::optim::Adam opt(model->parameters(), torch::optim::AdamOptions(1e-3));
+
+    auto opts = torch::TensorOptions().dtype(torch::kFloat32).device(dev);
+    auto audio = torch::randn({B, 8, 110250}, opts); // 5 с @ 22050 Гц
+
+    const int warm = 3, iters = 10;
+    double tSpec = 0, tFwd = 0, tBwd = 0;
+
+    for (int it = 0; it < warm + iters; ++it)
+    {
+        syncGpu();
+        auto t0 = Clock::now();
+        auto spec = computeSpectrogram(audio);
+        syncGpu();
+        const double a = msSince(t0);
+
+        t0 = Clock::now();
+        opt.zero_grad();
+        auto out = model->forward(spec);
+        auto loss = out.classLogits.mean() + out.azimuthSinCos.mean();
+        syncGpu();
+        const double b = msSince(t0);
+
+        t0 = Clock::now();
+        loss.backward();
+        opt.step();
+        syncGpu();
+        const double c = msSince(t0);
+
+        if (it >= warm)
+        {
+            tSpec += a;
+            tFwd += b;
+            tBwd += c;
+        }
+    }
+    tSpec /= iters;
+    tFwd /= iters;
+    tBwd /= iters;
+
+    std::cout << std::fixed << std::setprecision(1);
+    std::cout << "  спектрограмма (GPU):      " << std::setw(8) << tSpec << " ms\n";
+    std::cout << "  forward:                  " << std::setw(8) << tFwd << " ms\n";
+    std::cout << "  backward + Adam step:     " << std::setw(8) << tBwd << " ms\n";
+    std::cout << "  ИТОГО чистый шаг GPU:     " << std::setw(8) << (tSpec + tFwd + tBwd)
+        << " ms   <- быстрее GPU считать не может\n";
+    return tSpec + tFwd + tBwd;
+}
+
+// ------------------------------------------------------------
+//  [2] loss: время и проверка эквивалентности.
+// ------------------------------------------------------------
+using LossFn = std::function<torch::Tensor(const torch::Tensor&, const torch::Tensor&,
+                                           const std::vector<ObjList>&)>;
+
+static double benchLoss(const LossFn& fn,
+                        const torch::Tensor& logits,
+                        const torch::Tensor& az,
+                        const std::vector<std::vector<ObjList>>& sets,
+                        int iters)
+{
+    for (int i = 0; i < 3; ++i)
+    {
+        auto l = fn(logits, az, sets[i % sets.size()]);
+        l.backward();
+    }
+    syncGpu();
+    auto t0 = Clock::now();
+    for (int i = 0; i < iters; ++i)
+    {
+        auto l = fn(logits, az, sets[i % sets.size()]);
+        l.backward();
+    }
+    syncGpu();
+    return msSince(t0) / iters;
+}
+
+struct LossBenchResult
+{
+    double oldMs = 0.0;
+    double newMs = 0.0;
+};
+
+static LossBenchResult benchLossSection(torch::Device dev, int B)
+{
+    std::mt19937 rng(123);
+    const auto sets = makeObjectSets(8, B, rng);
+
+    auto optsF = torch::TensorOptions().dtype(torch::kFloat32).device(dev);
+    auto lg0 = torch::randn({B, MAX_OBJECTS_PER_FILE, NUM_CLASSES}, optsF);
+    auto az0 = torch::randn({B, MAX_OBJECTS_PER_FILE, 2}, optsF);
+
+    // --- Проверка корректности ---
+    auto leaf = [](const torch::Tensor& t)
+    {
+        auto x = t.detach().clone();
+        x.set_requires_grad(true);
+        return x;
+    };
+
+    auto l1 = leaf(lg0), a1 = leaf(az0);
+    auto l2 = leaf(lg0), a2 = leaf(az0);
+    auto l3 = leaf(lg0), a3 = leaf(az0);
+
+    auto lossBug = hungarianLossLegacy(l1, a1, sets[0], false);
+    auto lossFix = hungarianLossLegacy(l2, a2, sets[0], true);
+    auto lossNew = hungarianLossBatch(l3, a3, sets[0]);
+    lossFix.backward();
+    lossNew.backward();
+
+    const float vBug = lossBug.item<float>();
+    const float vFix = lossFix.item<float>();
+    const float vNew = lossNew.item<float>();
+    const float dGrad = std::max(
+        (l2.grad() - l3.grad()).abs().max().item<float>(),
+        (a2.grad() - a3.grad()).abs().max().item<float>());
+
+    std::cout << std::fixed << std::setprecision(6);
+    std::cout << "  значения loss на одних и тех же данных:\n";
+    std::cout << "    старый (как был, с багом нормировки): " << vBug << "\n";
+    std::cout << "    старый (исправл. нормировка по файлу и азимута): " << vFix << "\n";
+    std::cout << "    НОВЫЙ (векторизованный):               " << vNew << "\n";
+    std::cout << "    |исправленный старый - новый|          = "
+        << std::scientific << std::setprecision(2) << std::fabs(vFix - vNew)
+        << ",  max|Δ градиента| = " << dGrad << "\n";
+    const bool same = std::fabs(vFix - vNew) < 1e-4f && dGrad < 1e-4f;
+    std::cout << "    -> " << (same
                                   ? "НОВЫЙ loss совпадает с исправленным старым (значения и градиенты)."
                                   : "ВНИМАНИЕ: расхождение! Проверьте реализацию.")
         << "\n";
@@ -292,6 +436,8 @@ struct ValStats
     int matched = 0;
     double maeDeg = 0.0;
     int confidentHeads = 0;
+    int assigned = 0; // объектов, которым назначена голова
+    int argmaxOk = 0; // из них — голова с верным argmax-классом (шанс ~17%)
 };
 
 static float runValidation(
@@ -380,6 +526,8 @@ static float runValidation(
                 int bestC = 0;
                 for (int c = 1; c < NUM_CLASSES; ++c)
                     if (hp[c] > hp[bestC]) bestC = c;
+                ++st.assigned;
+                if (bestC == objs[b][j].first) ++st.argmaxOk;
                 if (bestC != objs[b][j].first || hp[bestC] <= 0.5f) continue;
                 ++st.matched;
                 const float s = ap[(b * MAX_OBJECTS_PER_FILE + h) * 2 + 0];
@@ -519,6 +667,9 @@ static int runTraining()
         const double avgConf = valIdx.empty()
                                    ? 0.0
                                    : double(vs.confidentHeads) / valIdx.size();
+        const double clsAcc = (vs.assigned > 0)
+                                  ? 100.0 * vs.argmaxOk / vs.assigned
+                                  : 0.0;
 
         scheduler.step();
 
@@ -534,6 +685,7 @@ static int runTraining()
             << "% | AzMAE: " << std::fixed << std::setprecision(1)
             << vs.maeDeg << " deg | ConfHeads/file: "
             << std::fixed << std::setprecision(2) << avgConf
+            << " | ClsAcc: " << std::setprecision(1) << clsAcc << "%"
             << " | " << std::setprecision(1) << secs << " s"
             << " | осталось ~" << std::setprecision(0)
             << secs * (epochs - epoch) / 60.0 << " мин";
@@ -547,6 +699,8 @@ static int runTraining()
         std::cout << "\n";
     }
 
+    std::cout.unsetf(std::ios::floatfield);
+    std::cout << std::setprecision(6);
     std::cout << "\nTraining complete! Best Val Loss: " << best_val_loss << "\n";
     std::cout << "Model saved to: deepfar_model.pt\n";
     return 0;
@@ -1127,159 +1281,3 @@ static void runCustomScene(const UcaGeometry &uca, float fs) {
             scene.addSource(std::move(src));
         }
         std::array<std::vector<float>, NUM_CHANNELS> ch8;
-        scene.generate(ch8, totalSamples, fs, uca);
-        const std::string name = "scene_dolphin.wav";
-        if (writeWavFloat32(name, ch8, static_cast<int>(fs)))
-            std::cout << "  Saved: " << name << "\n";
-        else
-            std::cout << "  FAILED: " << name << "\n";
-    }
-
-    if (useOcean) {
-        SceneParams sp = baseSp;
-        sp.oceanEnabled = true;
-        fillOceanParams(sp.oceanParams);
-        Scene scene;
-        scene.setParams(sp);
-        std::array<std::vector<float>, NUM_CHANNELS> ch8;
-        scene.generate(ch8, totalSamples, fs, uca);
-        const std::string name = "scene_ocean.wav";
-        if (writeWavFloat32(name, ch8, static_cast<int>(fs)))
-            std::cout << "  Saved: " << name << "\n";
-        else
-            std::cout << "  FAILED: " << name << "\n";
-    }
-
-    {
-        SceneParams sp = baseSp;
-        if (useOcean) {
-            sp.oceanEnabled = true;
-            fillOceanParams(sp.oceanParams);
-        }
-        Scene scene;
-        scene.setParams(sp);
-        if (useProp) {
-            auto src = makeProp();
-            src->setAzimuthDeg(azimuth);
-            scene.addSource(std::move(src));
-        }
-        if (useEng) {
-            auto src = makeEng();
-            src->setAzimuthDeg(azimuth);
-            scene.addSource(std::move(src));
-        }
-        if (useDolphin) {
-            auto src = makeDolphin();
-            src->setAzimuthDeg(dolphinAz);
-            scene.addSource(std::move(src));
-        }
-        std::array<std::vector<float>, NUM_CHANNELS> ch8;
-        scene.generate(ch8, totalSamples, fs, uca);
-        const std::string name = "scene_combined.wav";
-        if (writeWavFloat32(name, ch8, static_cast<int>(fs)))
-            std::cout << "  Saved: " << name << "\n";
-        else
-            std::cout << "  FAILED: " << name << "\n";
-
-        std::cout << "\n  Spectrum (combined, channel 0, first 8192 samples):\n";
-        const int FFT_N = std::min(8192, totalSamples);
-        std::vector<float> seg(ch8[0].begin(), ch8[0].begin() + FFT_N);
-        auto spec = amplitudeSpectrum(seg);
-        printSpectrumAscii(spec, fs, FFT_N, 15);
-    }
-
-    std::cout << "\n=== Профили подлодок (10 сек) ===\n";
-    {
-        SceneParams baseSp2;
-        baseSp2.soundSpeed = SOUND_SPEED_WATER;
-        baseSp2.receiverSnrDb = recvSnr;
-        baseSp2.noiseSeed = 42;
-        baseSp2.oceanEnabled = false;
-
-        DatasetParams dp;
-        dp.sampleRate = fs;
-        dp.outputDir = ".";
-        dp.masterSeed = 20260924;
-        dp.receiverSnrDb = recvSnr;
-        dp.azimuthDeg = azimuth;
-
-        DatasetSelection sel;
-        DatasetGenerator gen(uca, dp, sel);
-        const int n = gen.generateSingleProfiles(
-            baseSp2, 10, azimuth, dolphinAz, useDolphin, mixOcean);
-        std::cout << "  Created: " << n << " file(s).\n";
-    }
-
-    std::cout << "\n";
-}
-
-static void generateSingleFiles(const UcaGeometry &uca, float fs) {
-    runCustomScene(uca, fs);
-}
-
-// ------------------------------------------------------------
-//  ТЕСТОВЫЙ РЕЖИМ: свист дельфина (моно). Не меняется.
-// ------------------------------------------------------------
-static void generateWhistleTest(float fs) {
-    std::cout << "\n=== ТЕСТ: свист дельфина (моно) ===\n";
-    std::cout << "  Модель: DolphinWhistleTest\n";
-    std::cout << "  Длительность: 5 сек\n";
-    std::cout << "  Частота дискретизации: " << fs << " Гц\n";
-    std::cout << "  Формат: моно, 32-bit float\n\n";
-
-    DolphinWhistleTestParams p;
-    p.fs = fs;
-    p.durationSec = 5.0f;
-    p.seed = 77777;
-
-    DolphinWhistleTest gen(p);
-
-    const int totalSamples = static_cast<int>(fs * p.durationSec);
-    std::vector<float> buffer(totalSamples, 0.0f);
-    gen.generate(buffer.data(), totalSamples);
-
-    UcaGeometry uca(NUM_CHANNELS, UCA_RADIUS_M);
-    Propagation::Params pp;
-    pp.azimuthDeg = SCENE_AZIMUTH_DEG;
-    pp.soundSpeed = SOUND_SPEED_WATER;
-    pp.receiverSnrDb = SCENE_RECEIVER_SNR_DB;
-    pp.noiseSeed = 42;
-
-    Propagation prop(pp);
-    std::array<std::vector<float>, NUM_CHANNELS> ch8;
-    prop.propagate(buffer, totalSamples, fs, uca, ch8);
-
-    const std::string name = "whistle_test_8ch.wav";
-    if (writeWavFloat32(name, ch8, static_cast<int>(fs)))
-        std::cout << "  Saved: " << name << " (8 ch)\n";
-    else
-        std::cout << "  FAILED: " << name << "\n";
-
-    std::cout << "  Прогоните " << name << " через sound_digit и пришлите отчёт.\n\n";
-}
-
-// ------------------------------------------------------------
-//  Режим "2" — пакетный датасет (Multi).
-//
-//  Вопросы:
-//    - 5 профилей подлодок? (y/n)
-//    - Dolphin? (y/n)
-//    - SNR приёмника (dB)
-//    - файлов на класс (по умолчанию 10)
-//
-//  НЕ спрашиваем: uniformAzimuth, конкретный азимут, dolphinAz,
-//  mixWithOcean, dolphinInProfiles, OceanNoise. Всё это в Multi
-//  либо всегда (океан), либо всегда случайно (азимуты 0..360).
-// ------------------------------------------------------------
-static void generateDataset(const UcaGeometry &uca, float fs) {
-    std::cout << "\n=== Генерация датасета (Multi) ===\n";
-
-    DatasetSelection sel;
-    sel.ocean = true; // для совместимости поля; океан всегда
-
-    while (true) {
-        int r = askYesNo("Генерировать 5 профилей подлодок?");
-        if (r < 0) return;
-        sel.profiles = (r == 1);
-
-        r = askYesNo("Генерировать Dolphin?            ");

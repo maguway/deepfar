@@ -1,3 +1,169 @@
+        // Белый шум, модулированный медленной огибающей.
+        // Простой белый, без фильтрации — как в эталонной версии.
+        const float cavAmp = p_.cavitation;
+
+        // --- 3. Генерация отсчётов ---
+        for (int n = 0; n < numSamples; ++n)
+        {
+            const int64_t globalN = sampleOffset + n;
+            const float t = static_cast<float>(globalN) * invFs;
+
+            // 3a. Сумма гармоник с модуляцией
+            float s = 0.0f;
+            for (size_t k = 0; k < harmonicAmplitudes_.size(); ++k)
+            {
+                const float fk = f_blade * static_cast<float>(k + 1);
+                const float phase = TWO_PI_F * fk * t + harmonicPhases_[k];
+                s += harmonicAmplitudes_[k] * std::sin(phase);
+            }
+
+            // Амплитудная модуляция
+            const float modFactor = 1.0f + m * std::sin(TWO_PI_F * f_mod * t);
+            s *= modFactor;
+
+            // 3b. Кавитационный шум — чистый белый
+            const float cav = gauss_(rng_) * cavAmp * 0.5f;
+
+            // 3c. Белый шум приёмника
+            const float wgn = gauss_(rng_) * noiseAmp;
+
+            out[n] = s + cav + wgn;
+        }
+    }
+
+
+    // ------------------------------------------------------------
+    //  EngineSubmarine
+    // ------------------------------------------------------------
+
+    EngineSubmarine::EngineSubmarine(const EngineParams& p)
+        : p_(p), rng_(p.seed)
+    {
+        regeneratePhases();
+    }
+
+    void EngineSubmarine::setParams(const EngineParams& p)
+    {
+        p_ = p;
+        rng_.seed(p.seed);
+        regeneratePhases();
+    }
+
+    void EngineSubmarine::reset()
+    {
+        rng_.seed(p_.seed);
+        regeneratePhases();
+    }
+
+    void EngineSubmarine::regeneratePhases()
+    {
+        const int K = std::max(1, p_.numHarmonics);
+        harmonicPhases_.resize(K);
+        harmonicAmplitudes_.resize(K);
+
+        std::uniform_real_distribution<float> phaseDist(0.0f, TWO_PI_F);
+        for (int k = 0; k < K; ++k)
+        {
+            harmonicPhases_[k] = phaseDist(rng_);
+            harmonicAmplitudes_[k] = 1.0f / static_cast<float>(k + 1);
+        }
+    }
+
+    void EngineSubmarine::generate(float* out,
+                                   int numSamples,
+                                   float fs,
+                                   int64_t sampleOffset)
+    {
+        const float f_engine = p_.engineFreqHz();
+        const float invFs = 1.0f / fs;
+
+        // --- 1. Средняя мощность сигнала (для расчёта SNR) ---
+        float P_sig = 0.0f;
+        for (float A : harmonicAmplitudes_) P_sig += 0.5f * A * A;
+        for (int r = 0; r < p_.numResonances && r < 3; ++r)
+        {
+            P_sig += 0.5f * RES_AMPS[r] * RES_AMPS[r];
+        }
+
+        // --- 2. Шум по SNR ---
+        float P_noise = 0.0f;
+        if (p_.snrDb > 100.0f)
+        {
+            P_noise = 0.0f;
+        }
+        else if (p_.snrDb < -40.0f)
+        {
+            P_noise = P_sig * 1e4f;
+        }
+        else
+        {
+            P_noise = P_sig / std::pow(10.0f, p_.snrDb / 10.0f);
+        }
+        const float noiseAmp = std::sqrt(P_noise);
+
+        // --- 3. Генерация отсчётов ---
+        for (int n = 0; n < numSamples; ++n)
+        {
+            const int64_t globalN = sampleOffset + n;
+            const float t = static_cast<float>(globalN) * invFs;
+
+            // 3a. Гармоники двигателя
+            float s = 0.0f;
+            for (size_t k = 0; k < harmonicAmplitudes_.size(); ++k)
+            {
+                const float fk = f_engine * static_cast<float>(k + 1);
+                const float phase = TWO_PI_F * fk * t + harmonicPhases_[k];
+                s += harmonicAmplitudes_[k] * std::sin(phase);
+            }
+
+            // 3b. Резонансы корпуса
+            for (int r = 0; r < p_.numResonances && r < 3; ++r)
+            {
+                s += RES_AMPS[r] * std::sin(TWO_PI_F * RES_FREQS[r] * t);
+            }
+
+            // 3c. Механический широкополосный шум — чистый белый
+            const float mech = gauss_(rng_) * p_.mechNoiseLevel * 0.3f;
+
+            // 3d. Белый шум приёмника
+            const float wgn = gauss_(rng_) * noiseAmp;
+
+            out[n] = s + mech + wgn;
+        }
+    }
+
+
+    // ============================================================
+    //  Dolphin — дельфин-афалина (Tursiops truncatus)
+    // ============================================================
+
+    Dolphin::Dolphin(const DolphinParams& p)
+        : p_(p), rng_(p.seed)
+    {
+    }
+
+    void Dolphin::setParams(const DolphinParams& p)
+    {
+        p_ = p;
+        rng_.seed(p.seed);
+    }
+
+    void Dolphin::reset()
+    {
+        rng_.seed(p_.seed);
+    }
+
+    // ------------------------------------------------------------
+    //  Генерация событий: свисты
+    //
+    //  Свист — тональный сигнал с частотной модуляцией (ЧМ).
+    //  Частота плавно меняется от f0 к f1 за время whistleDuration.
+    //  Форма ЧМ — линейная (для простоты), но с добавлением
+    //  небольшой случайности в направлении (вверх/вниз).
+    // ------------------------------------------------------------
+    std::vector<Dolphin::Whistle>
+    Dolphin::generateWhistles(int numSamples, float fs, uint32_t seed)
+    {
         std::vector<Whistle> whistles;
         if (p_.numWhistlesPerSec <= 0) return whistles;
 
@@ -1019,131 +1185,3 @@ namespace hydro {
 
         const int n = countDist(rng);
         objs.reserve(static_cast<size_t>(n));
-
-        for (int i = 0; i < n; ++i) {
-            GeneratedObject o;
-            o.className = allowed[classDist(rng)];
-            o.azimuthDeg = azDist(rng);
-            objs.push_back(std::move(o));
-        }
-        return objs;
-    }
-
-    // ------------------------------------------------------------
-    //  Папка для файла по его objects.
-    //    - есть подлодки → папка ПЕРВОГО профиля подлодки;
-    //    - только дельфины → "Dolphin";
-    //    - пусто → "OceanNoise".
-    // ------------------------------------------------------------
-    std::string DatasetGenerator::folderForObjects(
-        const std::vector<GeneratedObject> &objects) {
-        for (const auto &o: objects) {
-            if (o.className != "Dolphin")
-                return o.className; // первый профиль подлодки
-        }
-        if (!objects.empty())
-            return "Dolphin";
-        return "OceanNoise";
-    }
-
-    // ------------------------------------------------------------
-    //  Сгенерировать ОДИН файл: объекты + океан (всегда).
-    //  Возвращает true при успехе.
-    // ------------------------------------------------------------
-    bool DatasetGenerator::generateOneFile(
-        const std::string &wavPath,
-        int numSamples,
-        std::vector<GeneratedObject> &objects,
-        std::mt19937 &rng) const {
-        // objects уже заполнены вызывающей стороной (sampleObjects).
-        SceneParams sp;
-        sp.soundSpeed = SOUND_SPEED_WATER;
-        sp.receiverSnrDb = p_.receiverSnrDb;
-        sp.noiseSeed = static_cast<uint32_t>(rng());
-
-        fillOceanDefaults(sp.oceanParams);
-        sp.oceanEnabled = true;
-        sp.oceanParams.level = ds::OCEAN_LEVEL_MIN +
-                               (ds::OCEAN_LEVEL_MAX - ds::OCEAN_LEVEL_MIN) *
-                               std::uniform_real_distribution<float>(0.0f, 1.0f)(rng);
-        sp.oceanParams.seed = static_cast<uint32_t>(rng());
-
-        Scene scene;
-        scene.setParams(sp);
-
-        for (const auto &o: objects) {
-            auto src = makeSource(o.className, rng);
-            if (!src) continue;
-            src->setAzimuthDeg(o.azimuthDeg);
-            scene.addSource(std::move(src));
-        }
-
-        std::array<std::vector<float>, NUM_CHANNELS> channels8;
-        scene.generate(channels8, numSamples, p_.sampleRate, uca_);
-
-        return writeWavFloat32(wavPath, channels8,
-                               static_cast<int>(p_.sampleRate));
-    }
-
-    // ------------------------------------------------------------
-    //  Основная функция Multi-генерации.
-    //
-    //  Всего файлов = filesPerClass × (число РАЗРЕШЁННЫХ классов).
-    //  Разрешённые классы: 5 профилей (если sel_.profiles) +
-    //  Dolphin (если sel_.dolphin). OceanNoise отдельно не считаем —
-    //  файлы «только океан» появляются естественно (sampleObjects
-    //  вернул пусто) и падают в папку OceanNoise.
-    // ------------------------------------------------------------
-    int DatasetGenerator::generate() {
-        int nClasses = 0;
-        if (sel_.profiles) nClasses += static_cast<int>(g_vesselProfiles.size());
-        if (sel_.dolphin) nClasses += 1;
-        if (nClasses <= 0) {
-            std::cerr << "generate: no classes selected (profiles/dolphin off)\n";
-            return 0;
-        }
-
-        const int totalFiles = p_.filesPerClass * nClasses;
-
-        std::cout << "\n=== Dataset generation (Multi) ===\n";
-        std::cout << "  classes:         " << nClasses
-                << " (profiles=" << sel_.profiles
-                << ", dolphin=" << sel_.dolphin << ")\n";
-        std::cout << "  files per class: " << p_.filesPerClass << "\n";
-        std::cout << "  total files:     " << totalFiles << "\n";
-        std::cout << "  max objects/file:" << MAX_OBJECTS_PER_FILE << "\n";
-        std::cout << "  duration:        " << p_.durationSec << " s\n";
-        std::cout << "  sample rate:     " << p_.sampleRate << " Hz\n";
-        std::cout << "  ocean:           ALWAYS ON\n";
-        std::cout << "  output dir:      " << p_.outputDir << "\n\n";
-
-        fs::create_directories(p_.outputDir);
-
-        std::mt19937 rng(p_.masterSeed);
-        const int numSamples = static_cast<int>(p_.sampleRate) * p_.durationSec;
-
-        std::vector<std::pair<std::string,
-            std::vector<GeneratedObject> > > entries;
-        entries.reserve(static_cast<size_t>(totalFiles));
-
-        int created = 0;
-        for (int i = 0; i < totalFiles; ++i) {
-            std::vector<GeneratedObject> objects = sampleObjects(rng);
-            const std::string folder = folderForObjects(objects);
-            const fs::path dir = fs::path(p_.outputDir) / folder;
-            fs::create_directories(dir);
-            const fs::path wavPath = dir / makeFileName(i + 1, ".wav");
-
-            if (!generateOneFile(wavPath.string(), numSamples, objects, rng)) {
-                std::cerr << "  [FAIL] " << wavPath << "\n";
-                continue;
-            }
-
-            std::cout << "  [" << (i + 1) << "/" << totalFiles << "] "
-                    << folder << "/" << wavPath.filename().string()
-                    << "  objects=" << objects.size();
-            for (const auto &o: objects) {
-                std::cout << "  (" << o.className
-                        << " @ " << std::fixed << std::setprecision(1)
-                        << o.azimuthDeg << "\u00b0)";
-            }
