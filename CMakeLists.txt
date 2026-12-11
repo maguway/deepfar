@@ -24,10 +24,10 @@ find_package(CUDAToolkit QUIET)
 
 if (CUDAToolkit_FOUND)
     message(STATUS "deepfar: CUDA Toolkit found. Using CUDA build of LibTorch.")
-    set(LIBTORCH_ROOT "D:/libs/libtorch_cu132" CACHE PATH "LibTorch root")
+    set(LIBTORCH_ROOT "D:/libs/libtorch_cu132" CACHE PATH "LibTorch root" FORCE)
 else ()
     message(STATUS "deepfar: CUDA Toolkit NOT found. Using CPU build of LibTorch.")
-    set(LIBTORCH_ROOT "D:/libs/libtorch_cpu" CACHE PATH "LibTorch root")
+    set(LIBTORCH_ROOT "D:/libs/libtorch_cpu" CACHE PATH "LibTorch root" FORCE)
 endif ()
 
 # Проверка, что папка реально существует

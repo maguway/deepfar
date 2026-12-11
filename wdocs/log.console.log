@@ -5,7 +5,6 @@ Loaded 600 entries
 Train: 471, Val: 129
 Starting training for 30 epochs...
 
-Epoch 1/30: 59 батчей по 8 файлов
 Epoch [1/30] Train Loss: 0.49422 | Val Loss: 0.448385 | Recall: 0.0% | AzMAE: 0.0 deg | ConfHeads/file: 0.00 | ClsAcc: 35.0% | 96.8 s | осталось ~47 мин  [*] Saved best model
 Epoch [2/30] Train Loss: 0.433402 | Val Loss: 0.440439 | Recall: 0.0% | AzMAE: 0.0 deg | ConfHeads/file: 0.01 | ClsAcc: 37.3% | 97.3 s | осталось ~45 мин  [*] Saved best model
 Epoch [3/30] Train Loss: 0.4172 | Val Loss: 0.424328 | Recall: 2.6% | AzMAE: 25.8 deg | ConfHeads/file: 0.47 | ClsAcc: 36.7% | 97.4 s | осталось ~44 мин  [*] Saved best model
