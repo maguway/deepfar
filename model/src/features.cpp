@@ -32,7 +32,7 @@ namespace deepfar
         constexpr int64_t n_fft = 2048;
         constexpr int64_t hop = 512;
         constexpr int64_t pad = n_fft / 2;
-        constexpr int64_t kFreqBins = 744; // ~8 кГц при fs = 22050
+        constexpr int64_t kFreqBins = 1025; // полный rfft-спектр: 0..fs/2 (~11 кГц) // было 744 ~8 кГц при fs = 22050
 
         torch::Tensor a = audio;
         bool hadBatch = (a.dim() == 3);
