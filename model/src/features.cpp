@@ -1,6 +1,7 @@
 #include "features.h"
 
-namespace deepfar {
+namespace deepfar
+{
     // ============================================================
     //  Признаки для сети. Для каждого кадра STFT и частотного бина:
     //
@@ -24,7 +25,8 @@ namespace deepfar {
     //
     //  Размер выхода: [B, 22, 744, nFrames] (или [22, 744, nFrames] без батча).
     // ============================================================
-    torch::Tensor computeSpectrogram(const torch::Tensor &audio) {
+    torch::Tensor computeSpectrogram(const torch::Tensor& audio)
+    {
         using torch::indexing::Slice;
 
         constexpr int64_t n_fft = 2048;
@@ -59,14 +61,10 @@ namespace deepfar {
         // --- Амплитуда: log|S_c| ---
         auto logMag = torch::log(spec.abs() + 1e-6f); // [B, CH, T, F]
 
-        // --- Разности фаз СОСЕДНИХ каналов (c, c+1 по кругу) ---
-        // Для UCA канал 0 — не центр: arg(S_c * conj(S_0)) при больших углах
-        // заворачивается на ±pi, и азимут восстанавливается неоднозначно.
-        // Соседние каналы разнесены на 2*pi/CH по кольцу, задержка между ними
-        // мала (<= 2R/c * sin(pi/CH)), фазовый сдвиг однозначен на всех частотах.
-        auto s0 = spec.index({Slice(), Slice(0, CH - 1)}); // [B, CH-1, T, F]
-        auto s1 = spec.index({Slice(), Slice(1, CH)}); // [B, CH-1, T, F]
-        auto cross = s1 * torch::conj(s0); // [B, CH-1, T, F]
+        // --- Разности фаз относительно канала 0 (cos / sin) ---
+        auto ref = spec.index({Slice(), Slice(0, 1)}); // [B, 1,    T, F]
+        auto others = spec.index({Slice(), Slice(1, CH)}); // [B, CH-1, T, F]
+        auto cross = others * torch::conj(ref); // [B, CH-1, T, F]
         auto crossMag = cross.abs().clamp_min(1e-12);
         auto cosD = torch::real(cross) / crossMag;
         auto sinD = torch::imag(cross) / crossMag;
