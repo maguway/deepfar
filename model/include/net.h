@@ -48,6 +48,6 @@ namespace deepfar
         torch::nn::Conv2d conv2{nullptr};
         torch::nn::Conv2d conv3{nullptr};
         torch::nn::Linear classifier{nullptr};
-        torch::nn::Linear azimuthHead{nullptr};
+        torch::nn::Sequential azimuthHead{nullptr};
     };
 } // namespace deepfar
