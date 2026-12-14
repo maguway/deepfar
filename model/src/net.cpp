@@ -25,15 +25,7 @@ namespace deepfar
         conv2 = torch::nn::Conv2d(torch::nn::Conv2dOptions(32, 64, 3).padding(1));
         conv3 = torch::nn::Conv2d(torch::nn::Conv2dOptions(64, 128, 3).padding(1));
         classifier = torch::nn::Linear(kFeatDim, MAX_OBJECTS_PER_FILE * NUM_CLASSES);
-        // Азимут — нелинейная функция от feat (синусоидальная зависимость
-        // от пространственных признаков). Линейного слоя 256->20 недостаточно:
-        // AzMAE застревает на ~27° (плато с эпохи 5). Два слоя с ReLU дают
-        // голове азимута нелинейную ёмкость.
-        azimuthHead = torch::nn::Sequential(
-            torch::nn::Linear(kFeatDim, 128),
-            torch::nn::ReLU(),
-            torch::nn::Linear(128, MAX_OBJECTS_PER_FILE * 2)
-        );
+        azimuthHead = torch::nn::Linear(kFeatDim, MAX_OBJECTS_PER_FILE * 2);
 
         register_module("conv1", conv1);
         register_module("conv2", conv2);

@@ -1,15 +1,15 @@
 === deepfar eval summary: split=val ===
 Total files: 129
 Azimuth pairs (matched): 722
-Azimuth MAE (deg):       31.53
-Azimuth median err (deg):25.20
+Azimuth MAE (deg):       28.68
+Azimuth median err (deg):23.10
 Detection: true=722, matched=722 (100.00% recall)
 
 --- Per-class (multi-label) ---
 class,precision,recall,f1,support
-Sub_Heavy,83.10,75.64,79.19,78
-Sub_Fast,81.43,76.00,78.62,75
-Sub_Stealth,77.05,63.51,69.63,74
-Sub_Rusty,80.23,84.15,82.14,82
-Sub_Medium,71.26,81.58,76.07,76
-Dolphin,90.74,60.49,72.59,81
+Sub_Heavy,79.03,62.82,70.00,78
+Sub_Fast,74.29,69.33,71.72,75
+Sub_Stealth,69.74,71.62,70.67,74
+Sub_Rusty,81.82,87.80,84.71,82
+Sub_Medium,70.37,75.00,72.61,76
+Dolphin,68.66,56.79,62.16,81
