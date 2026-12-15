@@ -30,7 +30,10 @@ namespace deepfar
         using torch::indexing::Slice;
 
         constexpr int64_t n_fft = 2048;
-        constexpr int64_t hop = 512;
+        constexpr int64_t hop = 256;    /* было 512, Что меняется: вдвое больше кадров STFT (T удваивается),
+        computeSpectrogram станет медленнее примерно вдвое (на CPU: было ~470 мс на батч в probe,
+        станет ~900 мс — приемлемо), но фазовой информации для азимута — вдвое больше.
+        Классы тоже получат больше кадров (может помочь Dolphin/Sub_Stealth)*/
         constexpr int64_t pad = n_fft / 2;
         constexpr int64_t kFreqBins = 1025; // полный rfft-спектр: 0..fs/2 (~11 кГц) // было 744 ~8 кГц при fs = 22050
 
