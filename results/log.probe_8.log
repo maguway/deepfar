@@ -1,50 +1,3 @@
-D:\work\cpp\deepfar\deepfar\build\model\Release>train --probe 8
-CWD: D:\work\cpp\deepfar\deepfar
-=== PROBE: один батч из 8 файл(ов), по этапам ===
-ATen/Parallel:
-        at::get_num_threads() : 6
-        at::get_num_interop_threads() : 6
-OpenMP 2019
-        omp_get_max_threads() : 6
-Intel(R) oneAPI Math Kernel Library Version 2026.2-Product Build 20260915 for Intel(R) 64 architecture applications
-        mkl_get_max_threads() : 6
-Intel(R) MKL-DNN v3.13.3 (Git Hash b38f97eb6f2173513112f15a0481750b8a66e901)
-std::thread::hardware_concurrency() : 12
-Environment variables:
-        OMP_NUM_THREADS : [not set]
-        MKL_NUM_THREADS : [not set]
-ATen parallel backend: OpenMP
-
-device: CPU
-[1] загрузка WAV...
-    готово: 165.583 ms, форма [8, 8, 110250]
-[2] спектрограмма...
-    готово: 436.797 ms, форма [8, 22, 1025, 216]
-[3] forward...
-    готово: 710.481 ms
-    объектов в файле(ах): 5 5 8 9 8 4 3 0 | выходы сети конечные: классы да, азимут да
-[4] loss...
-    [loss] старт: B=8, maxK=9
-    [loss] матрица стоимости [8, 10, 9], конечные значения: да, min=0.676142, max=2.75753
-    [loss] hungarianAssign: файл 0, K=5 (матрица 10x5)...
-    [loss] hungarianAssign готов, назначений: 5
-    [loss] hungarianAssign: файл 1, K=5 (матрица 10x5)...
-    [loss] hungarianAssign готов, назначений: 5
-    [loss] hungarianAssign: файл 2, K=8 (матрица 10x8)...
-    [loss] hungarianAssign готов, назначений: 8
-    [loss] hungarianAssign: файл 3, K=9 (матрица 10x9)...
-    [loss] hungarianAssign готов, назначений: 9
-    [loss] hungarianAssign: файл 4, K=8 (матрица 10x8)...
-    [loss] hungarianAssign готов, назначений: 8
-    [loss] hungarianAssign: файл 5, K=4 (матрица 10x4)...
-    [loss] hungarianAssign готов, назначений: 4
-    [loss] hungarianAssign: файл 6, K=3 (матрица 10x3)...
-    [loss] hungarianAssign готов, назначений: 3
-    готово: 5.6 ms, loss = 0.789894
-[5] backward...
-    готово: 983.798 ms
-=== PROBE завершён без зависаний ===
-
 D:\work\cpp\deepfar\deepfar\build\model\Release>train --probe 1
 CWD: D:\work\cpp\deepfar\deepfar
 === PROBE: один батч из 1 файл(ов), по этапам ===
@@ -64,18 +17,18 @@ ATen parallel backend: OpenMP
 
 device: CPU
 [1] загрузка WAV...
-    готово: 7.4876 ms, форма [1, 8, 110250]
+    готово: 16.5382 ms, форма [1, 8, 110250]
 [2] спектрограмма...
-    готово: 39.9174 ms, форма [1, 22, 1025, 216]
+    готово: 42.5811 ms, форма [1, 22, 1025, 216]
 [3] forward...
-    готово: 63.4089 ms
+    готово: 70.1911 ms
     объектов в файле(ах): 5 | выходы сети конечные: классы да, азимут да
 [4] loss...
     [loss] старт: B=1, maxK=5
-    [loss] матрица стоимости [1, 10, 5], конечные значения: да, min=0.650355, max=2.67894
+    [loss] матрица стоимости [1, 10, 5], конечные значения: да, min=0.682772, max=1.74031
     [loss] hungarianAssign: файл 0, K=5 (матрица 10x5)...
     [loss] hungarianAssign готов, назначений: 5
-    готово: 2.0556 ms, loss = 0.744249
+    готово: 2.2871 ms, loss = 0.980005
 [5] backward...
-    готово: 99.1639 ms
+    готово: 112.091 ms
 === PROBE завершён без зависаний ===
