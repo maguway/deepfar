@@ -65,9 +65,19 @@ namespace deepfar
         auto ref = spec.index({Slice(), Slice(0, 1)}); // [B, 1,    T, F]
         auto others = spec.index({Slice(), Slice(1, CH)}); // [B, CH-1, T, F]
         auto cross = others * torch::conj(ref); // [B, CH-1, T, F]
-        auto crossMag = cross.abs().clamp_min(1e-12);
-        auto cosD = torch::real(cross) / crossMag;
-        auto sinD = torch::imag(cross) / crossMag;
+        // Однозначная полоса фаз: f < c/(2*max_dt), max_dt = 2R/c ~ 0.67 мс
+        // -> ~750 Гц полная однозначность; берём до 4 кГц (пространственная
+        // неоднозначность, но без сворачивания по 2*pi, как на 11 кГц).
+        constexpr int64_t kPhaseBins = 372; // ~4 кГц при fs=22050, n_fft=2048
+        auto crossP = cross.index({Slice(), Slice(), Slice(), Slice(0, kPhaseBins)});
+        auto crossMag = crossP.abs();
+        auto mask = crossMag / (crossMag + 1e-6f); // тихие бины -> ~0
+        auto cosD = torch::real(crossP) / crossMag.clamp_min(1e-6f) * mask;
+        auto sinD = torch::imag(crossP) / crossMag.clamp_min(1e-6f) * mask;
+        // Паддим фазовые каналы нулями до kFreqBins, чтобы cat сошёлся по F.
+        auto padF = kFreqBins - kPhaseBins;
+        cosD = torch::constant_pad_nd(cosD, {0, padF}, 0.0f);
+        sinD = torch::constant_pad_nd(sinD, {0, padF}, 0.0f);
 
         // [B, CH + 2*(CH-1), T, F] -> [B, C, F, T]
         auto feat = torch::cat({logMag, cosD, sinD}, 1);

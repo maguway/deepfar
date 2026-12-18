@@ -274,7 +274,8 @@ namespace deepfar
             auto tgtE = targets.unsqueeze(1).expand({B, N, maxK, C});
             auto bce = bceLogits(logitsE, tgtE, torch::Reduction::None).mean(-1); // [B,N,maxK]
             auto dot = torch::matmul(azN.detach(), azTrue.transpose(1, 2)); // [B,N,maxK]
-            costCpu = (bce + (1.0 - dot) * 0.5).contiguous().cpu();
+            constexpr double kAzWeight = 2.0; // азимут весит больше класса
+            costCpu = (bce + kAzWeight * (1.0 - dot) * 0.5).contiguous().cpu();
         }
         const float* costPtr = costCpu.data_ptr<float>();
         if (g_lossDebug)
