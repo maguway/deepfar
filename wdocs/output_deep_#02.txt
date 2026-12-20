@@ -1,461 +1,3 @@
-        torch::Tensor spec = deepfar::computeSpectrogram(audio);
-
-        // 2. Модель.
-        auto model = std::make_shared<deepfar::ClassifierNet>();
-        try {
-            torch::load(model, "deepfar_model.pt");
-        } catch (const std::exception &) {
-            std::cerr << "Error: cannot load deepfar_model.pt. Train first.\n";
-            return 1;
-        }
-        model->eval();
-
-        // 3. Forward (без градиента).
-        torch::NoGradGuard no_grad;
-        auto input = spec.unsqueeze(0);
-        auto out = model->forward(input);
-
-        // [10, 6] и [10, 2].
-        auto clsProb = torch::sigmoid(out.classLogits.squeeze(0)).cpu();
-        auto az = out.azimuthSinCos.squeeze(0).cpu();
-
-        // 4. Собираем головы с уверенностью > 0.3.
-        struct Det {
-            int head;
-            int cls;
-            float conf;
-            float azDeg;
-        };
-        std::vector<Det> dets;
-
-        for (int h = 0; h < deepfar::MAX_OBJECTS_PER_FILE; ++h) {
-            int bestC = 0;
-            float bestP = -1.0f;
-            for (int c = 0; c < deepfar::NUM_CLASSES; ++c) {
-                const float p = clsProb[h][c].item<float>();
-                if (p > bestP) {
-                    bestP = p;
-                    bestC = c;
-                }
-            }
-            if (bestP <= 0.3f) continue;
-
-            const float s = az[h][0].item<float>();
-            const float co = az[h][1].item<float>();
-            float azDeg = std::atan2(s, co) * 180.0f / 3.14159265358979323846f;
-            if (azDeg < 0.0f) azDeg += 360.0f;
-
-            dets.push_back({h, bestC, bestP, azDeg});
-        }
-
-        std::sort(dets.begin(), dets.end(),
-                  [](const Det &a, const Det &b) { return a.conf > b.conf; });
-
-        // 5. Вывод.
-        std::cout << "\n--- DETECTIONS (" << dets.size() << ") ---\n";
-        if (dets.empty()) {
-            std::cout << "  (no confident objects; ocean only)\n";
-        } else {
-            std::cout << "  head  class         conf    azimuth\n";
-            std::cout << "  ----  ------------  ------  --------\n";
-            for (const auto &d: dets) {
-                std::cout << "  " << std::setw(4) << d.head
-                        << "  " << std::setw(12) << std::left
-                        << className(d.cls) << std::right
-                        << "  " << std::fixed << std::setprecision(3)
-                        << d.conf
-                        << "  " << std::setw(7) << std::setprecision(1)
-                        << d.azDeg << "\u00b0\n";
-            }
-        }
-
-        // 6. SRP-PHAT (Single-азимут, для сравнения).
-        try {
-            const float srpAz = deepfar::computeSRP_PHAT(audio);
-            std::cout << "\nSRP-PHAT azimuth: " << std::fixed
-                    << std::setprecision(1) << srpAz << "\u00b0"
-                    << "  (reliable for a single dominant object)\n";
-        } catch (const std::exception &e) {
-            std::cerr << "SRP-PHAT failed: " << e.what() << "\n";
-        }
-    } catch (const std::exception &e) {
-        std::cerr << "Error: " << e.what() << "\n";
-        return 1;
-    }
-    return 0;
-}
-
-
-
-
-
-// files\deepfar\model\src\dataset.cpp
-#include "dataset.h"
-#include <filesystem>
-#include <iostream>
-#include <algorithm>
-#include <random>
-#include <fstream>
-#include "nlohmann/json.hpp"
-
-namespace fs = std::filesystem;
-using namespace deepfar;
-
-Dataset::Dataset(const std::string &datasetDir) {
-    // Наши 7 классов (порядок важен!)
-    std::vector<std::string> classes = {
-        "Sub_Heavy", "Sub_Fast", "Sub_Stealth", "Sub_Rusty", "Sub_Medium", "Dolphin", "OceanNoise"
-    };
-
-    for (int i = 0; i < classes.size(); ++i) {
-        fs::path classPath = fs::path(datasetDir) / classes[i];
-        if (!fs::exists(classPath)) {
-            std::cerr << "Warning: class dir not found: " << classPath << "\n";
-            continue;
-        }
-        for (const auto &entry: fs::directory_iterator(classPath)) {
-            if (entry.path().extension() == ".wav") {
-                samples_.push_back({entry.path().string(), i});
-            }
-        }
-    }
-
-    // ДЕТЕРМИНИРОВАННЫЙ ПОРЯДОК.
-    // fs::directory_iterator не гарантирует порядок обхода.
-    // Сортируем по filepath, чтобы индексы в samples_ были
-    // стабильны между запусками и платформами.
-    std::sort(samples_.begin(), samples_.end(),
-              [](const Sample &a, const Sample &b) {
-                  return a.filepath < b.filepath;
-              });
-
-    std::cout << "Loaded " << samples_.size() << " samples from " << datasetDir << "\n";
-}
-
-std::pair<std::vector<size_t>, std::vector<size_t>>
-Dataset::split(const std::string& splitPath)
-{
-    std::vector<size_t> trainIdx;
-    std::vector<size_t> valIdx;
-
-    // 1. Пробуем загрузить ранее сохранённый сплит.
-    if (loadSplit(splitPath, trainIdx, valIdx) && splitMatches(trainIdx, valIdx))
-    {
-        std::cout << "Loaded split from " << splitPath
-                  << " (train=" << trainIdx.size()
-                  << ", val=" << valIdx.size() << ")\n";
-        return {trainIdx, valIdx};
-    }
-
-    // 2. Считаем стратифицированный сплит заново.
-    //    Для каждого класса отдельно перемешиваем его индексы
-    //    фиксированным seed и берём 80/20.
-    constexpr size_t NUM_CLASSES = 7;
-    constexpr unsigned SPLIT_SEED = 42;
-    constexpr double TRAIN_FRAC = 0.8;
-
-    std::vector<std::vector<size_t>> byClass(NUM_CLASSES);
-    for (size_t i = 0; i < samples_.size(); ++i)
-    {
-        const int c = samples_[i].classId;
-        if (c >= 0 && c < static_cast<int>(NUM_CLASSES))
-            byClass[c].push_back(i);
-        else
-            std::cerr << "Warning: sample " << i
-                      << " has invalid classId " << c << "\n";
-    }
-
-    std::mt19937 g(SPLIT_SEED);
-    for (auto& vec : byClass)
-    {
-        std::shuffle(vec.begin(), vec.end(), g);
-
-        const size_t n = vec.size();
-        const size_t nTrain = static_cast<size_t>(n * TRAIN_FRAC);
-        // Гарантируем хотя бы по одному в val, если класс непустой.
-        const size_t nVal = (n > 0 && n - nTrain == 0) ? 1 : (n - nTrain);
-        const size_t nTrainFinal = n - nVal;
-
-        trainIdx.insert(trainIdx.end(), vec.begin(), vec.begin() + nTrainFinal);
-        valIdx.insert(valIdx.end(), vec.begin() + nTrainFinal, vec.end());
-    }
-
-    // Перемешиваем итоговые списки — порядок не должен зависеть
-    // от порядка классов.
-    std::shuffle(trainIdx.begin(), trainIdx.end(), g);
-    std::shuffle(valIdx.begin(), valIdx.end(), g);
-
-    std::cout << "Computed stratified split (train=" << trainIdx.size()
-              << ", val=" << valIdx.size() << ")\n";
-
-    // 3. Сохраняем — чтобы в следующий раз загрузить.
-    if (!saveSplit(splitPath, trainIdx, valIdx))
-        std::cerr << "Warning: could not save split to " << splitPath << "\n";
-
-    return {trainIdx, valIdx};
-}
-
-bool Dataset::saveSplit(const std::string& path,
-                        const std::vector<size_t>& trainIdx,
-                        const std::vector<size_t>& valIdx) const
-{
-    try
-    {
-        // Создаём директорию, если её нет.
-        const fs::path p(path);
-        if (p.has_parent_path())
-            fs::create_directories(p.parent_path());
-
-        nlohmann::json j;
-        j["version"] = 1;
-        j["num_samples"] = samples_.size();
-        j["train"] = trainIdx;
-        j["val"]   = valIdx;
-
-        // Сохраняем filepath всех сэмплов — для проверки соответствия.
-        std::vector<std::string> files;
-        files.reserve(samples_.size());
-        for (const auto& s : samples_) files.push_back(s.filepath);
-        j["files"] = files;
-
-        std::ofstream f(path);
-        if (!f) return false;
-        f << j.dump(2);
-        return true;
-    }
-    catch (const std::exception& e)
-    {
-        std::cerr << "saveSplit error: " << e.what() << "\n";
-        return false;
-    }
-}
-
-bool Dataset::loadSplit(const std::string& path,
-                        std::vector<size_t>& trainIdx,
-                        std::vector<size_t>& valIdx) const
-{
-    std::ifstream f(path);
-    if (!f) return false;
-
-    try
-    {
-        nlohmann::json j;
-        f >> j;
-
-        if (!j.contains("train") || !j.contains("val") ||
-            !j.contains("num_samples") || !j.contains("files"))
-            return false;
-
-        if (j["num_samples"].get<size_t>() != samples_.size())
-            return false;
-
-        // Проверяем, что filepath совпадают (датасет не изменился).
-        const auto files = j["files"].get<std::vector<std::string>>();
-        if (files.size() != samples_.size())
-            return false;
-        for (size_t i = 0; i < samples_.size(); ++i)
-            if (files[i] != samples_[i].filepath)
-                return false;
-
-        trainIdx = j["train"].get<std::vector<size_t>>();
-        valIdx   = j["val"].get<std::vector<size_t>>();
-        return true;
-    }
-    catch (const std::exception& e)
-    {
-        std::cerr << "loadSplit error: " << e.what() << "\n";
-        return false;
-    }
-}
-
-bool Dataset::splitMatches(const std::vector<size_t>& trainIdx,
-                           const std::vector<size_t>& valIdx) const
-{
-    // Все индексы в диапазоне, без пересечений, покрывают всё.
-    std::vector<bool> seen(samples_.size(), false);
-    for (size_t i : trainIdx)
-    {
-        if (i >= samples_.size() || seen[i]) return false;
-        seen[i] = true;
-    }
-    for (size_t i : valIdx)
-    {
-        if (i >= samples_.size() || seen[i]) return false;
-        seen[i] = true;
-    }
-    for (bool s : seen) if (!s) return false;
-    return true;
-}
-
-
-
-
-// files\deepfar\model\src\doa.cpp
-#include "doa.h"
-#include <cmath>
-#include <iostream> // Для вывода в консоль
-
-namespace deepfar {
-    float computeSRP_PHAT(const torch::Tensor &audio) {
-        const int n_fft = 2048;
-        const int hop_length = 512;
-        const float sound_speed = 1500.0f;
-        const float radius = 0.5f;
-        const int fs = 22050;
-        const int max_freq_bin = 372;   // ~4000 Гц — исходное значение
-        // если 372: 372 × 22050 / 2048 ≈ 4005 Гц — ровно Rayleigh limit (c/(2R) = 4000/1 = 4000 Гц).
-        // если 140: 140 × 22050 / 2048 ≈ 1507 Гц — ровно Rayleigh limit (c/(2R) = 1500/1 = 1500 Гц). / результат хуже
-
-        std::cout << "[DOA] Starting SRP-PHAT...\n";
-
-        auto window = torch::hann_window(n_fft);
-        std::vector<torch::Tensor> stfts;
-        for (int ch = 0; ch < 8; ++ch) {
-            auto stft = torch::stft(
-                audio[ch].unsqueeze(0),
-                static_cast<int64_t>(n_fft),
-                static_cast<int64_t>(hop_length),
-                static_cast<int64_t>(n_fft),
-                std::optional<torch::Tensor>(window),
-                false, "reflect", false,
-                std::optional<bool>(true), std::optional<bool>(true)
-            );
-            stfts.push_back(stft);
-        }
-        std::cout << "[DOA] STFT done. Ref shape: " << stfts[0].sizes() << "\n";
-
-        std::vector<torch::Tensor> phat_specs;
-        auto ref = stfts[0];
-        for (int ch = 1; ch < 8; ++ch) {
-            auto cross = stfts[ch] * ref.conj();
-            auto mag = cross.abs() + 1e-10;
-            auto phat = cross / mag;
-
-            // Обрезаем: [1, 1025, 212] -> [372, 212]
-            auto sliced = phat.index({
-                torch::indexing::Slice(), torch::indexing::Slice(0, max_freq_bin), torch::indexing::Slice()
-            });
-            sliced = sliced.squeeze(0); // Убираем размерность батча
-            phat_specs.push_back(sliced);
-        }
-        std::cout << "[DOA] PHAT spec[0] shape: " << phat_specs[0].sizes() << "\n";
-
-        float best_angle = 0.0f;
-        float max_response = -1e9f;
-
-        auto freqs = torch::linspace(0, fs / 2.0, n_fft / 2 + 1).index({torch::indexing::Slice(0, max_freq_bin)});
-        std::cout << "[DOA] Freqs shape: " << freqs.sizes() << "\n";
-
-        for (int angle = 0; angle < 360; ++angle) {
-            float theta_rad = angle * M_PI / 180.0f;
-            float response = 0.0f;
-
-            for (int ch = 1; ch < 8; ++ch) {
-                float phi = 2.0f * M_PI * ch / 8.0f;
-                // Относительная задержка: задержка канала ch МИНУС задержка канала 0
-                float phi0 = 0.0f; // phi для канала 0
-                float dt_ch = -radius * std::cos(theta_rad - phi) / sound_speed;
-                float dt_0  = -radius * std::cos(theta_rad - phi0) / sound_speed;
-                float delay = dt_0 - dt_ch;
-
-                auto phase_shift = -2.0f * M_PI * freqs * delay;
-                auto complex_shift = torch::polar(torch::ones_like(phase_shift), phase_shift);
-
-                // Для первого угла и первого канала покажем размеры
-                if (angle == 0 && ch == 1) {
-                    std::cout << "[DOA] Debug: phat_specs[0] shape: " << phat_specs[0].sizes()
-                            << ", complex_shift shape: " << complex_shift.sizes() << "\n";
-                }
-
-                auto real_part = torch::real(phat_specs[ch - 1] * complex_shift.unsqueeze(1)).sum();
-                response += real_part.item<float>();
-            }
-
-            if (response > max_response) {
-                max_response = response;
-                best_angle = (float) angle;
-            }
-        }
-
-        std::cout << "[DOA] Best angle: " << best_angle << " (max response: " << max_response << ")\n";
-        return best_angle;
-    }
-} // namespace deepfar
-
-
-
-
-
-// files\deepfar\model\src\eval.cpp
-#define NOMINMAX
-#include "eval.h"
-#include "wav_loader.h"
-#include "features.h"
-#include "net.h"
-#include "hungarian.h"
-
-#include <nlohmann/json.hpp>
-
-#include <algorithm>
-#include <cmath>
-#include <fstream>
-#include <iomanip>
-#include <iostream>
-#include <numeric>
-#include <sstream>
-#include <stdexcept>
-#include <unordered_map>
-#include <windows.h>
-
-namespace fs = std::filesystem;
-using namespace deepfar;
-
-// ------------------------------------------------------------
-//  Классы.
-// ------------------------------------------------------------
-static const char *className(int id) {
-    static const char *names[NUM_CLASSES] = {
-        "Sub_Heavy", "Sub_Fast", "Sub_Stealth",
-        "Sub_Rusty", "Sub_Medium", "Dolphin"
-    };
-    if (id < 0 || id >= NUM_CLASSES) return "?";
-    return names[id];
-}
-
-static int classIdFromName(const std::string &name) {
-    for (int i = 0; i < NUM_CLASSES; ++i)
-        if (std::string(className(i)) == name) return i;
-    return -1;
-}
-
-// ------------------------------------------------------------
-//  labels.json -> entries.
-// ------------------------------------------------------------
-struct EvalEntry {
-    std::string file;
-    std::vector<std::pair<int, float> > objects; // (classId, az)
-};
-
-static std::vector<EvalEntry> loadEvalEntries(const std::string &labelsPath) {
-    std::ifstream f(labelsPath);
-    if (!f) throw std::runtime_error("cannot open " + labelsPath);
-    nlohmann::json j;
-    f >> j;
-
-    const nlohmann::json *arr = nullptr;
-    if (j.is_array()) arr = &j;
-    else if (j.contains("files") && j["files"].is_array()) arr = &j["files"];
-    else throw std::runtime_error("unexpected labels.json structure");
-
-    std::vector<EvalEntry> out;
-    out.reserve(arr->size());
-    for (const auto &e: *arr) {
-        EvalEntry ee;
-        ee.file = e.at("file").get<std::string>();
-        if (e.contains("sources") && e["sources"].is_array()) {
-            for (const auto &s: e["sources"]) {
-                const std::string cn = s.at("class").get<std::string>();
-                const int cid = classIdFromName(cn);
                 if (cid < 0) continue;
                 const float az = s.value("azimuth_deg", 0.0f);
                 ee.objects.emplace_back(cid, az);
@@ -869,7 +411,7 @@ namespace deepfar
         constexpr int64_t n_fft = 2048;
         constexpr int64_t hop = 512;
         constexpr int64_t pad = n_fft / 2;
-        constexpr int64_t kFreqBins = 744; // ~8 кГц при fs = 22050
+        constexpr int64_t kFreqBins = 1025; // полный rfft-спектр: 0..fs/2 (~11 кГц) // было 744 ~8 кГц при fs = 22050
 
         torch::Tensor a = audio;
         bool hadBatch = (a.dim() == 3);
@@ -902,9 +444,19 @@ namespace deepfar
         auto ref = spec.index({Slice(), Slice(0, 1)}); // [B, 1,    T, F]
         auto others = spec.index({Slice(), Slice(1, CH)}); // [B, CH-1, T, F]
         auto cross = others * torch::conj(ref); // [B, CH-1, T, F]
-        auto crossMag = cross.abs().clamp_min(1e-12);
-        auto cosD = torch::real(cross) / crossMag;
-        auto sinD = torch::imag(cross) / crossMag;
+        // Однозначная полоса фаз: f < c/(2*max_dt), max_dt = 2R/c ~ 0.67 мс
+        // -> ~750 Гц полная однозначность; берём до 4 кГц (пространственная
+        // неоднозначность, но без сворачивания по 2*pi, как на 11 кГц).
+        constexpr int64_t kPhaseBins = 372; // ~4 кГц при fs=22050, n_fft=2048
+        auto crossP = cross.index({Slice(), Slice(), Slice(), Slice(0, kPhaseBins)});
+        auto crossMag = crossP.abs();
+        auto mask = crossMag / (crossMag + 1e-6f); // тихие бины -> ~0
+        auto cosD = torch::real(crossP) / crossMag.clamp_min(1e-6f) * mask;
+        auto sinD = torch::imag(crossP) / crossMag.clamp_min(1e-6f) * mask;
+        // Паддим фазовые каналы нулями до kFreqBins, чтобы cat сошёлся по F.
+        auto padF = kFreqBins - kPhaseBins;
+        cosD = torch::constant_pad_nd(cosD, {0, padF}, 0.0f);
+        sinD = torch::constant_pad_nd(sinD, {0, padF}, 0.0f);
 
         // [B, CH + 2*(CH-1), T, F] -> [B, C, F, T]
         auto feat = torch::cat({logMag, cosD, sinD}, 1);
@@ -1302,3 +854,385 @@ static std::vector<std::vector<ObjList>> makeObjectSets(int nSets, int B, std::m
     for (auto& set : sets)
     {
         set.resize(B);
+        for (auto& o : set)
+        {
+            const int k = kd(rng);
+            for (int i = 0; i < k; ++i) o.emplace_back(cd(rng), ad(rng));
+        }
+    }
+    return sets;
+}
+
+// ------------------------------------------------------------
+//  [1] Чистое время GPU на шаг обучения.
+// ------------------------------------------------------------
+static double benchGpuCompute(torch::Device dev, int B)
+{
+    auto model = std::make_shared<ClassifierNet>();
+    model->to(dev);
+    model->train();
+    torch::optim::Adam opt(model->parameters(), torch::optim::AdamOptions(1e-3));
+
+    auto opts = torch::TensorOptions().dtype(torch::kFloat32).device(dev);
+    auto audio = torch::randn({B, 8, 110250}, opts); // 5 с @ 22050 Гц
+
+    const int warm = 3, iters = 10;
+    double tSpec = 0, tFwd = 0, tBwd = 0;
+
+    for (int it = 0; it < warm + iters; ++it)
+    {
+        syncGpu();
+        auto t0 = Clock::now();
+        auto spec = computeSpectrogram(audio);
+        syncGpu();
+        const double a = msSince(t0);
+
+        t0 = Clock::now();
+        opt.zero_grad();
+        auto out = model->forward(spec);
+        auto loss = out.classLogits.mean() + out.azimuthSinCos.mean();
+        syncGpu();
+        const double b = msSince(t0);
+
+        t0 = Clock::now();
+        loss.backward();
+        opt.step();
+        syncGpu();
+        const double c = msSince(t0);
+
+        if (it >= warm)
+        {
+            tSpec += a;
+            tFwd += b;
+            tBwd += c;
+        }
+    }
+    tSpec /= iters;
+    tFwd /= iters;
+    tBwd /= iters;
+
+    std::cout << std::fixed << std::setprecision(1);
+    std::cout << "  спектрограмма (GPU):      " << std::setw(8) << tSpec << " ms\n";
+    std::cout << "  forward:                  " << std::setw(8) << tFwd << " ms\n";
+    std::cout << "  backward + Adam step:     " << std::setw(8) << tBwd << " ms\n";
+    std::cout << "  ИТОГО чистый шаг GPU:     " << std::setw(8) << (tSpec + tFwd + tBwd)
+        << " ms   <- быстрее GPU считать не может\n";
+    return tSpec + tFwd + tBwd;
+}
+
+// ------------------------------------------------------------
+//  [2] loss: время и проверка эквивалентности.
+// ------------------------------------------------------------
+using LossFn = std::function<torch::Tensor(const torch::Tensor&, const torch::Tensor&,
+                                           const std::vector<ObjList>&)>;
+
+static double benchLoss(const LossFn& fn,
+                        const torch::Tensor& logits,
+                        const torch::Tensor& az,
+                        const std::vector<std::vector<ObjList>>& sets,
+                        int iters)
+{
+    for (int i = 0; i < 3; ++i)
+    {
+        auto l = fn(logits, az, sets[i % sets.size()]);
+        l.backward();
+    }
+    syncGpu();
+    auto t0 = Clock::now();
+    for (int i = 0; i < iters; ++i)
+    {
+        auto l = fn(logits, az, sets[i % sets.size()]);
+        l.backward();
+    }
+    syncGpu();
+    return msSince(t0) / iters;
+}
+
+struct LossBenchResult
+{
+    double oldMs = 0.0;
+    double newMs = 0.0;
+};
+
+static LossBenchResult benchLossSection(torch::Device dev, int B)
+{
+    std::mt19937 rng(123);
+    const auto sets = makeObjectSets(8, B, rng);
+
+    auto optsF = torch::TensorOptions().dtype(torch::kFloat32).device(dev);
+    auto lg0 = torch::randn({B, MAX_OBJECTS_PER_FILE, NUM_CLASSES}, optsF);
+    auto az0 = torch::randn({B, MAX_OBJECTS_PER_FILE, 2}, optsF);
+
+    // --- Проверка корректности ---
+    auto leaf = [](const torch::Tensor& t)
+    {
+        auto x = t.detach().clone();
+        x.set_requires_grad(true);
+        return x;
+    };
+
+    auto l1 = leaf(lg0), a1 = leaf(az0);
+    auto l2 = leaf(lg0), a2 = leaf(az0);
+    auto l3 = leaf(lg0), a3 = leaf(az0);
+
+    auto lossBug = hungarianLossLegacy(l1, a1, sets[0], false);
+    auto lossFix = hungarianLossLegacy(l2, a2, sets[0], true);
+    auto lossNew = hungarianLossBatch(l3, a3, sets[0]);
+    lossFix.backward();
+    lossNew.backward();
+
+    const float vBug = lossBug.item<float>();
+    const float vFix = lossFix.item<float>();
+    const float vNew = lossNew.item<float>();
+    const float dGrad = std::max(
+        (l2.grad() - l3.grad()).abs().max().item<float>(),
+        (a2.grad() - a3.grad()).abs().max().item<float>());
+
+    std::cout << std::fixed << std::setprecision(6);
+    std::cout << "  значения loss на одних и тех же данных:\n";
+    std::cout << "    старый (как был, с багом нормировки): " << vBug << "\n";
+    std::cout << "    старый (исправл. нормировка по файлу и азимута): " << vFix << "\n";
+    std::cout << "    НОВЫЙ (векторизованный):               " << vNew << "\n";
+    std::cout << "    |исправленный старый - новый|          = "
+        << std::scientific << std::setprecision(2) << std::fabs(vFix - vNew)
+        << ",  max|Δ градиента| = " << dGrad << "\n";
+    const bool same = std::fabs(vFix - vNew) < 1e-4f && dGrad < 1e-4f;
+    std::cout << "    -> " << (same
+                                  ? "НОВЫЙ loss совпадает с исправленным старым (значения и градиенты)."
+                                  : "ВНИМАНИЕ: расхождение! Проверьте реализацию.")
+        << "\n";
+    if (std::fabs(vBug - vFix) > 1e-4f)
+        std::cout << "    -> старый loss с багом отличается: нормировка считалась не по файлам.\n";
+    std::cout << "\n";
+
+    // --- Время ---
+    auto lgT = torch::randn({B, MAX_OBJECTS_PER_FILE, NUM_CLASSES},
+                            optsF.requires_grad(true));
+    auto azT = torch::randn({B, MAX_OBJECTS_PER_FILE, 2}, optsF.requires_grad(true));
+
+    LossBenchResult r;
+    r.oldMs = benchLoss(
+        [](const torch::Tensor& a, const torch::Tensor& b, const std::vector<ObjList>& o)
+        {
+            return hungarianLossLegacy(a, b, o, false);
+        },
+        lgT, azT, sets, 20);
+    r.newMs = benchLoss(
+        [](const torch::Tensor& a, const torch::Tensor& b, const std::vector<ObjList>& o)
+        {
+            return hungarianLossBatch(a, b, o);
+        },
+        lgT, azT, sets, 20);
+
+    std::cout << std::fixed << std::setprecision(2);
+    std::cout << "  loss forward+backward, мс на батч (B=" << B << "):\n";
+    std::cout << "    СТАРЫЙ: " << std::setw(8) << r.oldMs << " ms\n";
+    std::cout << "    НОВЫЙ : " << std::setw(8) << r.newMs << " ms   (в "
+        << std::setprecision(1) << (r.oldMs / std::max(1e-9, r.newMs)) << " раз быстрее)\n";
+    return r;
+}
+
+// ------------------------------------------------------------
+//  [3] Сквозные проходы по реальному датасету.
+// ------------------------------------------------------------
+static double benchLoaderOnly(const std::vector<TrainEntry>& entries,
+                              const std::vector<size_t>& order,
+                              int bs, int nBatches)
+{
+    auto t0 = Clock::now();
+    for (int bi = 0; bi < nBatches; ++bi)
+    {
+        std::vector<torch::Tensor> specs;
+        for (int k = 0; k < bs; ++k)
+            specs.push_back(loadWav8Ch("dataset/" + entries[order[bi * bs + k]].file));
+        auto audio = torch::stack(specs);
+        (void)audio;
+    }
+    return msSince(t0) / nBatches;
+}
+
+static double runPipelineOld(const std::vector<TrainEntry>& entries,
+                             const std::vector<size_t>& order,
+                             torch::Device dev, int bs, int nBatches)
+{
+    auto model = std::make_shared<ClassifierNet>();
+    model->to(dev);
+    model->train();
+    torch::optim::Adam opt(model->parameters(), torch::optim::AdamOptions(1e-3));
+
+    float sink = 0.0f;
+    syncGpu();
+    auto t0 = Clock::now();
+    for (int bi = 0; bi < nBatches; ++bi)
+    {
+        // Чтение файлов в основном потоке — GPU в это время простаивает.
+        std::vector<torch::Tensor> specs;
+        std::vector<ObjList> objs;
+        for (int k = 0; k < bs; ++k)
+        {
+            const auto& te = entries[order[bi * bs + k]];
+            specs.push_back(loadWav8Ch("dataset/" + te.file));
+            objs.push_back(te.objects);
+        }
+        auto audio = torch::stack(specs).to(dev);
+        auto inputs = computeSpectrogram(audio);
+
+        opt.zero_grad();
+        auto out = model->forward(inputs);
+        auto loss = hungarianLossLegacy(out.classLogits, out.azimuthSinCos, objs, false);
+        loss.backward();
+        opt.step();
+        sink += loss.item<float>(); // sync на каждом батче, как было
+    }
+    syncGpu();
+    (void)sink;
+    return msSince(t0) / nBatches;
+}
+
+static double runPipelineNew(const std::vector<TrainEntry>& entries,
+                             const std::vector<size_t>& order,
+                             torch::Device dev, int bs, int nBatches)
+{
+    auto model = std::make_shared<ClassifierNet>();
+    model->to(dev);
+    model->train();
+    torch::optim::Adam opt(model->parameters(), torch::optim::AdamOptions(1e-3));
+
+    std::vector<size_t> sub(order.begin(), order.begin() + static_cast<size_t>(nBatches) * bs);
+    torch::Tensor runLoss = torch::zeros({}, dev);
+
+    syncGpu();
+    auto t0 = Clock::now();
+    {
+        BatchPrefetcher pf(entries, sub, bs, dev.is_cuda());
+        Batch batch;
+        while (pf.next(batch))
+        {
+            auto audio = batch.audio.to(dev, /*non_blocking=*/true);
+            auto inputs = computeSpectrogram(audio);
+
+            opt.zero_grad();
+            auto out = model->forward(inputs);
+            auto loss = hungarianLossBatch(out.classLogits, out.azimuthSinCos, batch.objs);
+            loss.backward();
+            opt.step();
+            runLoss += loss.detach();
+        }
+    }
+    syncGpu();
+    (void)runLoss.item<float>();
+    return msSince(t0) / nBatches;
+}
+
+static void chdirToProjectRoot(const char* argv0)
+{
+    try
+    {
+        const fs::path exeDir = fs::absolute(argv0).parent_path();
+        const fs::path root2 = exeDir / ".." / "..";
+        const fs::path root3 = exeDir / ".." / ".." / "..";
+        if (fs::exists(root2 / "dataset") && fs::exists(root2 / "CMakeLists.txt"))
+            fs::current_path(fs::weakly_canonical(root2));
+        else if (fs::exists(root3 / "dataset") && fs::exists(root3 / "CMakeLists.txt"))
+            fs::current_path(fs::weakly_canonical(root3));
+    }
+    catch (...)
+    {
+    }
+}
+
+int main(int argc, char** argv)
+{
+    SetConsoleOutputCP(CP_UTF8);
+
+    int bs = 8;
+    if (argc >= 2) bs = std::max(1, std::atoi(argv[1]));
+    chdirToProjectRoot(argc > 0 ? argv[0] : "");
+
+    std::cout << "=== deepfar: тест GPU и сравнение СТАРОГО/НОВОГО обучения ===\n";
+    std::cout << "CWD: " << fs::current_path().string() << "\n";
+    std::cout << "batch_size = " << bs << "\n\n";
+
+    // ---------------- [0] Окружение ----------------
+    std::cout << "[0] Окружение\n";
+    const bool cuda = torch::cuda::is_available();
+    std::cout << "  torch::cuda::is_available(): " << (cuda ? "YES" : "NO") << "\n";
+    if (!cuda)
+    {
+        std::cout << "\n  GPU НЕ ИСПОЛЬЗУЕТСЯ — это и есть причина. Проверьте:\n"
+            "   1) CMake выбрал libtorch_cpu (устаревший кэш: LIBTORCH_ROOT задан с CACHE).\n"
+            "      Сделайте Reset Cache and Reload; в логе должно быть\n"
+            "      'Using CUDA build of LibTorch'.\n"
+            "   2) MSVC выкинул torch_cuda.dll при линковке. Добавьте к exe:\n"
+            "      target_link_options(<tgt> PRIVATE \"/INCLUDE:?warp_size@cuda@at@@YAHXZ\")\n"
+            "   3) Драйвер NVIDIA / версия CUDA не подходит под libtorch_cu*.\n";
+        return 1;
+    }
+
+    std::cout << "  устройств: " << torch::cuda::device_count()
+        << ",  cuDNN: " << (torch::cuda::cudnn_is_available() ? "YES" : "NO (свёртки будут медленными!)")
+        << "\n\n";
+
+    at::globalContext().setBenchmarkCuDNN(true); // как в train.cpp
+    torch::Device dev(torch::kCUDA);
+
+    // ---------------- [1] Чистый шаг GPU ----------------
+    std::cout << "[1] Чистое время GPU на шаг (синтетические данные, без диска и loss)\n";
+    const double gpuStepMs = benchGpuCompute(dev, bs);
+    std::cout << "\n";
+
+    // ---------------- [2] Loss ----------------
+    std::cout << "[2] Loss: старый против нового\n";
+    const LossBenchResult lossRes = benchLossSection(dev, bs);
+    std::cout << "\n";
+
+    // ---------------- [3] Сквозной прогон ----------------
+    std::cout << "[3] Сквозной прогон по реальному датасету\n";
+    double oldMs = 0.0, newMs = 0.0, loadMs = 0.0;
+    bool haveE2E = false;
+    try
+    {
+        auto entries = loadTrainEntries("dataset/labels.json");
+        const int nBatches = static_cast<int>(
+            std::min<size_t>(20, entries.size() / static_cast<size_t>(bs)));
+        if (nBatches < 4)
+        {
+            std::cout << "  слишком мало файлов в dataset/labels.json — пропускаю.\n\n";
+        }
+        else
+        {
+            std::vector<size_t> order(entries.size());
+            std::iota(order.begin(), order.end(), size_t{0});
+            std::mt19937 g(1);
+            std::shuffle(order.begin(), order.end(), g);
+
+            // Прогреваем кэш ОС: оба варианта читают файлы из памяти,
+            // поэтому сравнение честное (в обучении со 2-й эпохи так и есть).
+            const size_t need = static_cast<size_t>(nBatches) * bs;
+            for (size_t i = 0; i < need; ++i)
+                (void)loadWav8Ch("dataset/" + entries[order[i]].file);
+
+            std::cout << "  батчей в замере: " << nBatches << " (по " << bs << " файлов)\n";
+
+            loadMs = benchLoaderOnly(entries, order, bs, nBatches);
+
+            // Прогрев (cuDNN, аллокатор), потом замер.
+            (void)runPipelineOld(entries, order, dev, bs, 3);
+            oldMs = runPipelineOld(entries, order, dev, bs, nBatches);
+            (void)runPipelineNew(entries, order, dev, bs, 3);
+            newMs = runPipelineNew(entries, order, dev, bs, nBatches);
+            haveE2E = true;
+
+            std::cout << std::fixed << std::setprecision(1);
+            std::cout << "  чтение одного батча с диска (синхронно): " << std::setw(8) << loadMs << " ms\n";
+            std::cout << "  СТАРЫЙ пайплайн, мс на батч:              " << std::setw(8) << oldMs << " ms\n";
+            std::cout << "  НОВЫЙ пайплайн, мс на батч:               " << std::setw(8) << newMs << " ms"
+                << "   (в " << (oldMs / std::max(1e-9, newMs)) << " раз быстрее)\n\n";
+        }
+    }
+    catch (const std::exception& e)
+    {
+        std::cout << "  пропущено: " << e.what() << "\n\n";
+    }
+
+    // ---------------- Итог ----------------
