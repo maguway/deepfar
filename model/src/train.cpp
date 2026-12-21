@@ -104,7 +104,7 @@ static float runValidation(
                     const double ps = ap[(b * MAX_OBJECTS_PER_FILE + h) * 2 + 0];
                     const double pc = ap[(b * MAX_OBJECTS_PER_FILE + h) * 2 + 1];
                     const double cs = (1.0 - (ps * s + pc * c)) * 0.5;
-                    cm[h][j] = bce + 2.0 * cs; // тот же вес, что в loss
+                    cm[h][j] = bce + cs; // тот же вес, что в loss
                 }
             auto as = hungarianAssign(cm);
             for (int j = 0; j < K; ++j)
