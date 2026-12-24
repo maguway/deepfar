@@ -6,57 +6,56 @@ Loaded 5100 entries
 Train: 4072, Val: 1028
 Starting training for 50 epochs...
 
-Epoch 1/50: 509 батчей по 8 файлов
-Epoch [1/50] Train Loss: 0.434608 | Val Loss: 0.413537 | Recall: 6.1% | AzMAE: 28.2 deg | ConfHeads/file: 0.82 | ClsAcc: 42.4% | 32.9 s | осталось ~27 мин  [*] Saved best model
-Epoch [2/50] Train Loss: 0.389948 | Val Loss: 0.357799 | Recall: 28.7% | AzMAE: 26.7 deg | ConfHeads/file: 3.66 | ClsAcc: 52.8% | 25.3 s | осталось ~20 мин  [*] Saved best model
-Epoch [3/50] Train Loss: 0.323796 | Val Loss: 0.302023 | Recall: 46.8% | AzMAE: 25.6 deg | ConfHeads/file: 5.68 | ClsAcc: 56.8% | 25.1 s | осталось ~20 мин  [*] Saved best model
-Epoch [4/50] Train Loss: 0.28152 | Val Loss: 0.277086 | Recall: 46.6% | AzMAE: 24.6 deg | ConfHeads/file: 5.50 | ClsAcc: 56.8% | 24.5 s | осталось ~19 мин  [*] Saved best model
-Epoch [5/50] Train Loss: 0.27217 | Val Loss: 0.281843 | Recall: 52.2% | AzMAE: 26.2 deg | ConfHeads/file: 6.28 | ClsAcc: 59.4% | 25.8 s | осталось ~19 мин
-Epoch [6/50] Train Loss: 0.251396 | Val Loss: 0.263463 | Recall: 48.4% | AzMAE: 24.1 deg | ConfHeads/file: 5.82 | ClsAcc: 58.4% | 26.5 s | осталось ~19 мин  [*] Saved best model
-Epoch [7/50] Train Loss: 0.241447 | Val Loss: 0.255581 | Recall: 48.4% | AzMAE: 24.5 deg | ConfHeads/file: 5.69 | ClsAcc: 58.6% | 26.6 s | осталось ~19 мин  [*] Saved best model
-Epoch [8/50] Train Loss: 0.233875 | Val Loss: 0.268358 | Recall: 52.1% | AzMAE: 26.2 deg | ConfHeads/file: 6.13 | ClsAcc: 60.3% | 26.3 s | осталось ~18 мин
-Epoch [9/50] Train Loss: 0.231283 | Val Loss: 0.260536 | Recall: 47.0% | AzMAE: 25.1 deg | ConfHeads/file: 5.60 | ClsAcc: 58.2% | 26.3 s | осталось ~18 мин
-Epoch [10/50] Train Loss: 0.22296 | Val Loss: 0.240467 | Recall: 53.1% | AzMAE: 23.3 deg | ConfHeads/file: 6.23 | ClsAcc: 60.7% | 27.0 s | осталось ~18 мин  [*] Saved best model
-Epoch [11/50] Train Loss: 0.216144 | Val Loss: 0.240962 | Recall: 51.5% | AzMAE: 23.6 deg | ConfHeads/file: 6.05 | ClsAcc: 60.2% | 32.4 s | осталось ~21 мин
-Epoch [12/50] Train Loss: 0.221397 | Val Loss: 0.243465 | Recall: 52.7% | AzMAE: 23.6 deg | ConfHeads/file: 6.41 | ClsAcc: 59.2% | 28.6 s | осталось ~18 мин
-Epoch [13/50] Train Loss: 0.211132 | Val Loss: 0.244013 | Recall: 52.9% | AzMAE: 22.9 deg | ConfHeads/file: 6.15 | ClsAcc: 60.0% | 27.0 s | осталось ~17 мин
-Epoch [14/50] Train Loss: 0.212509 | Val Loss: 0.246146 | Recall: 51.5% | AzMAE: 23.2 deg | ConfHeads/file: 6.16 | ClsAcc: 59.6% | 26.9 s | осталось ~16 мин
-Epoch [15/50] Train Loss: 0.204851 | Val Loss: 0.236028 | Recall: 52.7% | AzMAE: 22.9 deg | ConfHeads/file: 6.11 | ClsAcc: 60.2% | 27.4 s | осталось ~16 мин  [*] Saved best model
-Epoch [16/50] Train Loss: 0.200192 | Val Loss: 0.2321 | Recall: 53.8% | AzMAE: 22.8 deg | ConfHeads/file: 6.14 | ClsAcc: 60.8% | 27.1 s | осталось ~15 мин  [*] Saved best model
-Epoch [17/50] Train Loss: 0.183754 | Val Loss: 0.224392 | Recall: 53.8% | AzMAE: 22.1 deg | ConfHeads/file: 6.13 | ClsAcc: 60.8% | 27.3 s | осталось ~15 мин  [*] Saved best model
-Epoch [18/50] Train Loss: 0.178325 | Val Loss: 0.231081 | Recall: 53.7% | AzMAE: 22.2 deg | ConfHeads/file: 5.93 | ClsAcc: 61.7% | 27.7 s | осталось ~15 мин
-Epoch [19/50] Train Loss: 0.175357 | Val Loss: 0.231736 | Recall: 52.9% | AzMAE: 22.7 deg | ConfHeads/file: 5.93 | ClsAcc: 60.6% | 27.1 s | осталось ~14 мин
-Epoch [20/50] Train Loss: 0.172613 | Val Loss: 0.232288 | Recall: 54.9% | AzMAE: 22.5 deg | ConfHeads/file: 6.31 | ClsAcc: 61.6% | 27.1 s | осталось ~14 мин
-Epoch [21/50] Train Loss: 0.168526 | Val Loss: 0.230249 | Recall: 54.8% | AzMAE: 22.1 deg | ConfHeads/file: 6.04 | ClsAcc: 62.3% | 27.3 s | осталось ~13 мин
-Epoch [22/50] Train Loss: 0.166714 | Val Loss: 0.230072 | Recall: 56.1% | AzMAE: 22.2 deg | ConfHeads/file: 6.21 | ClsAcc: 62.1% | 28.2 s | осталось ~13 мин
-Epoch [23/50] Train Loss: 0.164758 | Val Loss: 0.231473 | Recall: 54.2% | AzMAE: 22.2 deg | ConfHeads/file: 6.23 | ClsAcc: 60.8% | 27.4 s | осталось ~12 мин
-Epoch [24/50] Train Loss: 0.15829 | Val Loss: 0.234069 | Recall: 54.3% | AzMAE: 22.0 deg | ConfHeads/file: 6.01 | ClsAcc: 61.7% | 27.0 s | осталось ~12 мин
-Epoch [25/50] Train Loss: 0.154674 | Val Loss: 0.234944 | Recall: 53.5% | AzMAE: 21.9 deg | ConfHeads/file: 5.84 | ClsAcc: 62.1% | 26.9 s | осталось ~11 мин
-Epoch [26/50] Train Loss: 0.159038 | Val Loss: 0.2338 | Recall: 55.3% | AzMAE: 22.4 deg | ConfHeads/file: 6.14 | ClsAcc: 61.9% | 27.4 s | осталось ~11 мин
-Epoch [27/50] Train Loss: 0.148543 | Val Loss: 0.240143 | Recall: 55.8% | AzMAE: 22.7 deg | ConfHeads/file: 6.07 | ClsAcc: 62.5% | 27.7 s | осталось ~11 мин
-Epoch [28/50] Train Loss: 0.144861 | Val Loss: 0.242127 | Recall: 53.6% | AzMAE: 22.9 deg | ConfHeads/file: 5.90 | ClsAcc: 62.4% | 27.5 s | осталось ~10 мин
-Epoch [29/50] Train Loss: 0.148469 | Val Loss: 0.239689 | Recall: 53.9% | AzMAE: 22.7 deg | ConfHeads/file: 5.92 | ClsAcc: 62.2% | 28.3 s | осталось ~10 мин
-Epoch [30/50] Train Loss: 0.138939 | Val Loss: 0.239031 | Recall: 56.5% | AzMAE: 23.1 deg | ConfHeads/file: 6.45 | ClsAcc: 62.5% | 27.0 s | осталось ~9 мин
-Epoch [31/50] Train Loss: 0.135332 | Val Loss: 0.250417 | Recall: 54.9% | AzMAE: 22.5 deg | ConfHeads/file: 6.02 | ClsAcc: 62.4% | 26.8 s | осталось ~9 мин
-Epoch [32/50] Train Loss: 0.124396 | Val Loss: 0.244429 | Recall: 53.9% | AzMAE: 22.7 deg | ConfHeads/file: 5.77 | ClsAcc: 63.4% | 27.0 s | осталось ~8 мин
-Epoch [33/50] Train Loss: 0.121242 | Val Loss: 0.245398 | Recall: 55.5% | AzMAE: 22.9 deg | ConfHeads/file: 6.01 | ClsAcc: 63.6% | 27.9 s | осталось ~8 мин
-Epoch [34/50] Train Loss: 0.119385 | Val Loss: 0.247215 | Recall: 54.8% | AzMAE: 22.6 deg | ConfHeads/file: 5.83 | ClsAcc: 63.9% | 27.4 s | осталось ~7 мин
-Epoch [35/50] Train Loss: 0.117552 | Val Loss: 0.248517 | Recall: 54.6% | AzMAE: 22.7 deg | ConfHeads/file: 5.88 | ClsAcc: 63.3% | 27.9 s | осталось ~7 мин
-Epoch [36/50] Train Loss: 0.114571 | Val Loss: 0.257975 | Recall: 54.4% | AzMAE: 22.8 deg | ConfHeads/file: 5.81 | ClsAcc: 63.2% | 27.4 s | осталось ~6 мин
-Epoch [37/50] Train Loss: 0.112792 | Val Loss: 0.260655 | Recall: 55.5% | AzMAE: 22.5 deg | ConfHeads/file: 5.96 | ClsAcc: 64.1% | 27.3 s | осталось ~6 мин
-Epoch [38/50] Train Loss: 0.11094 | Val Loss: 0.253964 | Recall: 55.8% | AzMAE: 22.4 deg | ConfHeads/file: 5.92 | ClsAcc: 64.0% | 26.6 s | осталось ~5 мин
-Epoch [39/50] Train Loss: 0.109176 | Val Loss: 0.257327 | Recall: 55.3% | AzMAE: 22.5 deg | ConfHeads/file: 5.94 | ClsAcc: 63.7% | 28.3 s | осталось ~5 мин
-Epoch [40/50] Train Loss: 0.106394 | Val Loss: 0.261171 | Recall: 54.9% | AzMAE: 22.9 deg | ConfHeads/file: 5.78 | ClsAcc: 64.0% | 27.3 s | осталось ~5 мин
-Epoch [41/50] Train Loss: 0.104553 | Val Loss: 0.259662 | Recall: 55.8% | AzMAE: 22.7 deg | ConfHeads/file: 5.97 | ClsAcc: 64.0% | 27.8 s | осталось ~4 мин
-Epoch [42/50] Train Loss: 0.102361 | Val Loss: 0.262803 | Recall: 56.1% | AzMAE: 22.8 deg | ConfHeads/file: 5.96 | ClsAcc: 64.3% | 27.4 s | осталось ~4 мин
-Epoch [43/50] Train Loss: 0.100705 | Val Loss: 0.268364 | Recall: 55.6% | AzMAE: 23.1 deg | ConfHeads/file: 5.82 | ClsAcc: 64.7% | 27.5 s | осталось ~3 мин
-Epoch [44/50] Train Loss: 0.0993044 | Val Loss: 0.271066 | Recall: 55.7% | AzMAE: 23.2 deg | ConfHeads/file: 5.87 | ClsAcc: 64.1% | 27.1 s | осталось ~3 мин
-Epoch [45/50] Train Loss: 0.0967506 | Val Loss: 0.270436 | Recall: 55.7% | AzMAE: 22.8 deg | ConfHeads/file: 5.81 | ClsAcc: 64.5% | 27.9 s | осталось ~2 мин
-Epoch [46/50] Train Loss: 0.0953178 | Val Loss: 0.275788 | Recall: 55.8% | AzMAE: 22.7 deg | ConfHeads/file: 5.79 | ClsAcc: 64.8% | 27.5 s | осталось ~2 мин
-Epoch [47/50] Train Loss: 0.0900429 | Val Loss: 0.275352 | Recall: 55.5% | AzMAE: 22.8 deg | ConfHeads/file: 5.80 | ClsAcc: 64.3% | 28.8 s | осталось ~1 мин
-Epoch [48/50] Train Loss: 0.0885001 | Val Loss: 0.27641 | Recall: 55.1% | AzMAE: 23.0 deg | ConfHeads/file: 5.74 | ClsAcc: 64.4% | 28.2 s | осталось ~1 мин
-Epoch [49/50] Train Loss: 0.0873589 | Val Loss: 0.275706 | Recall: 56.4% | AzMAE: 23.0 deg | ConfHeads/file: 5.86 | ClsAcc: 64.9% | 26.6 s | осталось ~0 мин
-Epoch [50/50] Train Loss: 0.0862844 | Val Loss: 0.279042 | Recall: 55.7% | AzMAE: 23.0 deg | ConfHeads/file: 5.78 | ClsAcc: 64.7% | 27.5 s | осталось ~0 мин
+Epoch [1/50] Train Loss: 0.433904 | Val Loss: 0.415167 | Recall: 12.6% | AzMAE: 29.4 deg | ConfHeads/file: 2.11 | ClsAcc: 39.9% | 86.3 s | осталось ~70 мин  [*] Saved best model
+Epoch [2/50] Train Loss: 0.395091 | Val Loss: 0.375871 | Recall: 19.2% | AzMAE: 25.1 deg | ConfHeads/file: 3.01 | ClsAcc: 42.8% | 38.7 s | осталось ~31 мин  [*] Saved best model
+Epoch [3/50] Train Loss: 0.350747 | Val Loss: 0.342741 | Recall: 35.6% | AzMAE: 25.2 deg | ConfHeads/file: 4.85 | ClsAcc: 51.0% | 42.0 s | осталось ~33 мин  [*] Saved best model
+Epoch [4/50] Train Loss: 0.32475 | Val Loss: 0.325366 | Recall: 37.4% | AzMAE: 23.9 deg | ConfHeads/file: 5.08 | ClsAcc: 49.9% | 41.3 s | осталось ~32 мин  [*] Saved best model
+Epoch [5/50] Train Loss: 0.311812 | Val Loss: 0.317815 | Recall: 40.9% | AzMAE: 24.9 deg | ConfHeads/file: 5.68 | ClsAcc: 50.5% | 42.6 s | осталось ~32 мин  [*] Saved best model
+Epoch [6/50] Train Loss: 0.311681 | Val Loss: 0.305161 | Recall: 39.9% | AzMAE: 22.4 deg | ConfHeads/file: 5.18 | ClsAcc: 52.5% | 42.0 s | осталось ~31 мин  [*] Saved best model
+Epoch [7/50] Train Loss: 0.283585 | Val Loss: 0.334381 | Recall: 43.6% | AzMAE: 26.1 deg | ConfHeads/file: 6.31 | ClsAcc: 51.7% | 43.2 s | осталось ~31 мин
+Epoch [8/50] Train Loss: 0.274264 | Val Loss: 0.287427 | Recall: 44.2% | AzMAE: 22.7 deg | ConfHeads/file: 5.70 | ClsAcc: 54.5% | 42.6 s | осталось ~30 мин  [*] Saved best model
+Epoch [9/50] Train Loss: 0.264077 | Val Loss: 0.28635 | Recall: 47.4% | AzMAE: 23.6 deg | ConfHeads/file: 6.08 | ClsAcc: 55.4% | 43.4 s | осталось ~30 мин  [*] Saved best model
+Epoch [10/50] Train Loss: 0.256327 | Val Loss: 0.276428 | Recall: 45.3% | AzMAE: 23.1 deg | ConfHeads/file: 5.77 | ClsAcc: 54.7% | 42.3 s | осталось ~28 мин  [*] Saved best model
+Epoch [11/50] Train Loss: 0.244028 | Val Loss: 0.264095 | Recall: 46.8% | AzMAE: 22.9 deg | ConfHeads/file: 5.85 | ClsAcc: 55.6% | 43.0 s | осталось ~28 мин  [*] Saved best model
+Epoch [12/50] Train Loss: 0.237179 | Val Loss: 0.262662 | Recall: 48.6% | AzMAE: 23.6 deg | ConfHeads/file: 6.03 | ClsAcc: 56.6% | 42.3 s | осталось ~27 мин  [*] Saved best model
+Epoch [13/50] Train Loss: 0.248572 | Val Loss: 0.26444 | Recall: 48.5% | AzMAE: 22.0 deg | ConfHeads/file: 6.11 | ClsAcc: 55.9% | 42.0 s | осталось ~26 мин
+Epoch [14/50] Train Loss: 0.229384 | Val Loss: 0.264726 | Recall: 48.7% | AzMAE: 23.0 deg | ConfHeads/file: 6.05 | ClsAcc: 56.2% | 43.7 s | осталось ~26 мин
+Epoch [15/50] Train Loss: 0.224509 | Val Loss: 0.259929 | Recall: 50.6% | AzMAE: 23.7 deg | ConfHeads/file: 6.18 | ClsAcc: 57.0% | 41.8 s | осталось ~24 мин  [*] Saved best model
+Epoch [16/50] Train Loss: 0.216056 | Val Loss: 0.259064 | Recall: 51.5% | AzMAE: 23.7 deg | ConfHeads/file: 6.23 | ClsAcc: 57.7% | 40.6 s | осталось ~23 мин  [*] Saved best model
+Epoch [17/50] Train Loss: 0.200772 | Val Loss: 0.246535 | Recall: 50.3% | AzMAE: 22.4 deg | ConfHeads/file: 6.01 | ClsAcc: 58.2% | 39.6 s | осталось ~22 мин  [*] Saved best model
+Epoch [18/50] Train Loss: 0.193869 | Val Loss: 0.246618 | Recall: 50.9% | AzMAE: 23.0 deg | ConfHeads/file: 5.92 | ClsAcc: 58.8% | 38.4 s | осталось ~20 мин
+Epoch [19/50] Train Loss: 0.191649 | Val Loss: 0.247858 | Recall: 51.5% | AzMAE: 22.8 deg | ConfHeads/file: 5.99 | ClsAcc: 59.6% | 38.9 s | осталось ~20 мин
+Epoch [20/50] Train Loss: 0.188105 | Val Loss: 0.253254 | Recall: 51.4% | AzMAE: 23.8 deg | ConfHeads/file: 6.01 | ClsAcc: 58.5% | 38.0 s | осталось ~19 мин
+Epoch [21/50] Train Loss: 0.187005 | Val Loss: 0.245186 | Recall: 52.1% | AzMAE: 23.0 deg | ConfHeads/file: 5.98 | ClsAcc: 59.7% | 38.1 s | осталось ~18 мин  [*] Saved best model
+Epoch [22/50] Train Loss: 0.178174 | Val Loss: 0.246712 | Recall: 52.4% | AzMAE: 23.2 deg | ConfHeads/file: 5.99 | ClsAcc: 60.0% | 37.2 s | осталось ~17 мин
+Epoch [23/50] Train Loss: 0.177741 | Val Loss: 0.239694 | Recall: 52.7% | AzMAE: 22.8 deg | ConfHeads/file: 5.99 | ClsAcc: 60.3% | 36.8 s | осталось ~17 мин  [*] Saved best model
+Epoch [24/50] Train Loss: 0.171365 | Val Loss: 0.243425 | Recall: 53.6% | AzMAE: 22.5 deg | ConfHeads/file: 6.16 | ClsAcc: 60.1% | 37.5 s | осталось ~16 мин
+Epoch [25/50] Train Loss: 0.166258 | Val Loss: 0.245911 | Recall: 53.1% | AzMAE: 23.2 deg | ConfHeads/file: 6.08 | ClsAcc: 60.4% | 38.3 s | осталось ~16 мин
+Epoch [26/50] Train Loss: 0.164176 | Val Loss: 0.25777 | Recall: 51.3% | AzMAE: 24.3 deg | ConfHeads/file: 5.86 | ClsAcc: 59.1% | 37.8 s | осталось ~15 мин
+Epoch [27/50] Train Loss: 0.159969 | Val Loss: 0.253618 | Recall: 51.9% | AzMAE: 22.6 deg | ConfHeads/file: 5.79 | ClsAcc: 60.5% | 38.1 s | осталось ~15 мин
+Epoch [28/50] Train Loss: 0.15499 | Val Loss: 0.251609 | Recall: 53.8% | AzMAE: 23.1 deg | ConfHeads/file: 6.13 | ClsAcc: 60.3% | 37.9 s | осталось ~14 мин
+Epoch [29/50] Train Loss: 0.152658 | Val Loss: 0.262117 | Recall: 50.9% | AzMAE: 22.8 deg | ConfHeads/file: 5.61 | ClsAcc: 60.1% | 38.4 s | осталось ~13 мин
+Epoch [30/50] Train Loss: 0.148449 | Val Loss: 0.255653 | Recall: 52.7% | AzMAE: 22.7 deg | ConfHeads/file: 5.80 | ClsAcc: 61.4% | 38.2 s | осталось ~13 мин
+Epoch [31/50] Train Loss: 0.145384 | Val Loss: 0.25866 | Recall: 52.6% | AzMAE: 22.9 deg | ConfHeads/file: 5.88 | ClsAcc: 61.0% | 38.2 s | осталось ~12 мин
+Epoch [32/50] Train Loss: 0.13295 | Val Loss: 0.258018 | Recall: 52.9% | AzMAE: 22.9 deg | ConfHeads/file: 5.75 | ClsAcc: 61.8% | 38.3 s | осталось ~11 мин
+Epoch [33/50] Train Loss: 0.129579 | Val Loss: 0.255433 | Recall: 53.5% | AzMAE: 23.2 deg | ConfHeads/file: 5.93 | ClsAcc: 61.0% | 38.7 s | осталось ~11 мин
+Epoch [34/50] Train Loss: 0.128547 | Val Loss: 0.269944 | Recall: 52.2% | AzMAE: 23.9 deg | ConfHeads/file: 5.67 | ClsAcc: 61.7% | 38.0 s | осталось ~10 мин
+Epoch [35/50] Train Loss: 0.130184 | Val Loss: 0.260341 | Recall: 54.0% | AzMAE: 23.3 deg | ConfHeads/file: 5.96 | ClsAcc: 61.2% | 38.6 s | осталось ~10 мин
+Epoch [36/50] Train Loss: 0.122199 | Val Loss: 0.264289 | Recall: 52.6% | AzMAE: 23.0 deg | ConfHeads/file: 5.73 | ClsAcc: 61.5% | 38.4 s | осталось ~9 мин
+Epoch [37/50] Train Loss: 0.119654 | Val Loss: 0.266979 | Recall: 52.5% | AzMAE: 23.1 deg | ConfHeads/file: 5.80 | ClsAcc: 61.2% | 40.9 s | осталось ~9 мин
+Epoch [38/50] Train Loss: 0.118008 | Val Loss: 0.262133 | Recall: 53.6% | AzMAE: 23.7 deg | ConfHeads/file: 5.90 | ClsAcc: 61.6% | 38.4 s | осталось ~8 мин
+Epoch [39/50] Train Loss: 0.115466 | Val Loss: 0.268367 | Recall: 53.0% | AzMAE: 23.0 deg | ConfHeads/file: 5.87 | ClsAcc: 61.4% | 42.6 s | осталось ~8 мин
+Epoch [40/50] Train Loss: 0.114159 | Val Loss: 0.269327 | Recall: 52.5% | AzMAE: 23.4 deg | ConfHeads/file: 5.79 | ClsAcc: 61.2% | 42.0 s | осталось ~7 мин
+Epoch [41/50] Train Loss: 0.111853 | Val Loss: 0.275212 | Recall: 52.4% | AzMAE: 22.8 deg | ConfHeads/file: 5.76 | ClsAcc: 61.5% | 42.2 s | осталось ~6 мин
+Epoch [42/50] Train Loss: 0.109182 | Val Loss: 0.276224 | Recall: 52.8% | AzMAE: 23.3 deg | ConfHeads/file: 5.70 | ClsAcc: 61.5% | 42.8 s | осталось ~6 мин
+Epoch [43/50] Train Loss: 0.107908 | Val Loss: 0.282274 | Recall: 52.2% | AzMAE: 23.2 deg | ConfHeads/file: 5.73 | ClsAcc: 61.5% | 41.5 s | осталось ~5 мин
+Epoch [44/50] Train Loss: 0.105773 | Val Loss: 0.275005 | Recall: 53.3% | AzMAE: 23.4 deg | ConfHeads/file: 5.84 | ClsAcc: 61.6% | 43.6 s | осталось ~4 мин
+Epoch [45/50] Train Loss: 0.103133 | Val Loss: 0.285798 | Recall: 52.1% | AzMAE: 23.2 deg | ConfHeads/file: 5.65 | ClsAcc: 61.9% | 39.9 s | осталось ~3 мин
+Epoch [46/50] Train Loss: 0.108064 | Val Loss: 0.285888 | Recall: 52.2% | AzMAE: 22.8 deg | ConfHeads/file: 5.69 | ClsAcc: 61.4% | 32.2 s | осталось ~2 мин
+Epoch [47/50] Train Loss: 0.097111 | Val Loss: 0.290061 | Recall: 51.9% | AzMAE: 23.3 deg | ConfHeads/file: 5.59 | ClsAcc: 61.8% | 29.1 s | осталось ~1 мин
+Epoch [48/50] Train Loss: 0.0953039 | Val Loss: 0.293941 | Recall: 51.5% | AzMAE: 23.0 deg | ConfHeads/file: 5.57 | ClsAcc: 61.6% | 35.9 s | осталось ~1 мин
+Epoch [49/50] Train Loss: 0.0942317 | Val Loss: 0.28974 | Recall: 52.6% | AzMAE: 23.2 deg | ConfHeads/file: 5.69 | ClsAcc: 61.7% | 41.2 s | осталось ~1 мин
+Epoch [50/50] Train Loss: 0.0928735 | Val Loss: 0.291972 | Recall: 52.0% | AzMAE: 23.0 deg | ConfHeads/file: 5.70 | ClsAcc: 61.7% | 39.0 s | осталось ~0 мин
 
-Training complete! Best Val Loss: 0.224392
+Training complete! Best Val Loss: 0.239694
 Model saved to: deepfar_model.pt
